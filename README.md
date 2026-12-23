@@ -14,6 +14,7 @@ of a chat. Plain `claude` is not changed.
 ## Install
 
 ```bash
+git clone https://github.com/priyanshdevx/claude-gemini.git
 cd claude-gemini
 ./install.sh                              # asks you to paste your Gemini API key
 # or, to create a Gemini-only key in your own GCP project with gcloud:
