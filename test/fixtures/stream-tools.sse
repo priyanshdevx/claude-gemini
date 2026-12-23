@@ -1,0 +1,51 @@
+event: interaction.created
+data: {"interaction":{"object":"interaction","model":"gemini-4-carbon"},"event_type":"interaction.created"}
+
+event: interaction.status_update
+data: {"status":"in_progress","event_type":"interaction.status_update"}
+
+event: step.start
+data: {"index":0,"step":{"type":"thought"},"event_type":"step.start"}
+
+event: step.delta
+data: {"index":0,"delta":{"signature":"EsoBCscBAVjVB3vy+pNexf116SkGQcMebdB6AgSQmCWCG9LK7vSr+xYYFl1j+F4K7MzvJq648Euvr6o4bGvSVPEgIy9yrMwmiZR58h147X+MiFhN7KaECFW6kwd3P+acSsRnGkHuIUm44NmB4ePjNaY7upbKT8LMam1Y1rNMFq8idJjqSw73R4iZ84W8tLG/hsVcl8H0ooqZjGrmyMhqn1R3GpU+59o7oAHoQpi1JhUQmg/luY7RaVkbPwGTYR/U9J5HXMPn7lGBngfTrw==","type":"thought_signature"},"event_type":"step.delta"}
+
+event: step.stop
+data: {"index":0,"event_type":"step.stop"}
+
+event: step.start
+data: {"index":1,"step":{"type":"model_output"},"event_type":"step.start"}
+
+event: step.delta
+data: {"index":1,"delta":{"text":"I will read both files for you","type":"text"},"event_type":"step.delta"}
+
+event: step.delta
+data: {"index":1,"delta":{"text":" now.","type":"text"},"event_type":"step.delta"}
+
+event: step.stop
+data: {"index":1,"event_type":"step.stop"}
+
+event: step.start
+data: {"index":2,"step":{"id":"call_18346947460425699705","type":"function_call","name":"Read","arguments":{}},"event_type":"step.start"}
+
+event: step.delta
+data: {"index":2,"delta":{"arguments":"{\"file_path\":\"/etc/hosts\"}","type":"arguments_delta"},"event_type":"step.delta"}
+
+event: step.stop
+data: {"index":2,"event_type":"step.stop"}
+
+event: step.start
+data: {"index":3,"step":{"id":"call_18346947460425700018","type":"function_call","name":"Read","arguments":{}},"event_type":"step.start"}
+
+event: step.delta
+data: {"index":3,"delta":{"arguments":"{\"file_path\":\"/etc/shells\"}","type":"arguments_delta"},"event_type":"step.delta"}
+
+event: step.stop
+data: {"index":3,"event_type":"step.stop"}
+
+event: interaction.completed
+data: {"interaction":{"status":"requires_action","usage":{"total_tokens":160,"total_input_tokens":108,"input_tokens_by_modality":[{"modality":"text","tokens":108}],"total_cached_tokens":0,"total_output_tokens":52,"output_tokens_by_modality":[{"modality":"text","tokens":52}],"total_tool_use_tokens":0,"total_thought_tokens":0,"initial_input_tokens":108},"created":"2026-12-23T08:54:00Z","updated":"2026-12-23T08:54:00Z","service_tier":"standard","object":"interaction","model":"gemini-4-carbon"},"event_type":"interaction.completed"}
+
+event: done
+data: [DONE]
+

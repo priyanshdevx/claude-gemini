@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# claude-gemini: Claude Code with Gemini models added next to the Claude models.
+#
+# Starts the local bridge (~/.claude-gemini/bridge.mjs), runs Claude Code against it, and stops
+# the bridge when Claude Code exits. Starts on Gemini; switch with /model:
+#   /model gemini-4-carbon     Gemini (any gemini-* model name works)
+#   /model opus                back to Claude, on your normal login
+# Plain `claude` is not touched by any of this.
+#
+# Settings (environment variables, all optional):
+#   CLAUDE_GEMINI_MODEL   model to start on (default gemini-4-carbon)
+#   CLAUDE_GEMINI_PORT    port to try first (default 4099; a free port is used if it is taken)
+#   BRIDGE_SEARCH_MODEL   Claude model that runs WebSearch while Gemini is active (default claude-sonnet-5-5)
+#   CLAUDE_GEMINI_HOME    where the bridge lives (default ~/.claude-gemini)
+#
+# The Gemini API key comes from macOS Keychain (service name: gemini-api-key), or else from the
+# GEMINI_API_KEY environment variable. Only the bridge receives it, never Claude Code.
+
+set -uo pipefail
+
+HOME_DIR="${CLAUDE_GEMINI_HOME:-$HOME/.claude-gemini}"
+LOG="$HOME_DIR/bridge.log"
+DEFAULT_MODEL="${CLAUDE_GEMINI_MODEL:-gemini-4-carbon}"
+
+KEY=""
+if command -v security >/dev/null 2>&1; then
+  KEY="$(security find-generic-password -s gemini-api-key -w 2>/dev/null || true)"
+fi
+KEY="${KEY:-${GEMINI_API_KEY:-}}"
+unset GEMINI_API_KEY
+if [ -z "$KEY" ]; then
+  echo "claude-gemini: no Gemini API key found." >&2
+  echo "On a Mac: security add-generic-password -a \"\$USER\" -s gemini-api-key -w" >&2
+  echo "Elsewhere: export GEMINI_API_KEY=... in your shell profile." >&2
+  exit 1
+fi
+
+# /model saves the chosen model as the default for new sessions in settings.json. A Gemini model
+# there would break plain `claude`, so remember the default now and put it back on exit.
+SETTINGS="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
+ORIG_MODEL="$(node -e '
+  try { const s = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+        process.stdout.write(JSON.stringify(s.model ?? null)); }
+  catch { process.stdout.write("null"); }' "$SETTINGS")"
+# If another claude-gemini session already put a Gemini model there, use the last real default instead.
+SAVED_DEFAULT="$HOME_DIR/default-model.json"
+case "$ORIG_MODEL" in
+  \"gemini-*) [ -f "$SAVED_DEFAULT" ] && ORIG_MODEL="$(cat "$SAVED_DEFAULT")" ;;
+  *) printf '%s' "$ORIG_MODEL" > "$SAVED_DEFAULT" ;;
+esac
+restore_default_model() {
+  node -e '
+    const fs = require("fs");
+    const [file, origJson] = process.argv.slice(1);
+    let s;
+    try { s = JSON.parse(fs.readFileSync(file, "utf8")); } catch { process.exit(0); }
+    if (typeof s.model !== "string" || !/^gemini-/i.test(s.model)) process.exit(0);
+    const orig = JSON.parse(origJson);
+    if (typeof orig === "string" && !/^gemini-/i.test(orig)) s.model = orig; else delete s.model;
+    const tmp = file + ".claude-gemini.tmp";
+    fs.writeFileSync(tmp, JSON.stringify(s, null, 2) + "\n", { mode: fs.statSync(file).mode });
+    fs.renameSync(tmp, file);
+    console.error("claude-gemini: restored your default model for plain claude: " + (s.model ?? "(none)"));
+  ' "$SETTINGS" "$ORIG_MODEL"
+}
+
+PORT_FILE="$(mktemp "${TMPDIR:-/tmp}/claude-gemini-port.XXXXXX")" || exit 1
+TOKEN="$(node -e 'process.stdout.write(require("crypto").randomBytes(16).toString("hex"))')" || exit 1
+
+# The key goes only to the bridge, never into Claude Code's environment.
+GEMINI_API_KEY="$KEY" BRIDGE_TOKEN="$TOKEN" BRIDGE_PORT="${CLAUDE_GEMINI_PORT:-4099}" BRIDGE_PORT_FILE="$PORT_FILE" \
+  node "$HOME_DIR/bridge.mjs" >>"$LOG" 2>&1 &
+BRIDGE_PID=$!
+unset KEY
+
+cleanup() {
+  kill "$BRIDGE_PID" 2>/dev/null
+  rm -f "$PORT_FILE"
+  restore_default_model
+}
+trap cleanup EXIT HUP TERM
+
+PORT=""
+for _ in $(seq 100); do
+  PORT="$(cat "$PORT_FILE" 2>/dev/null)"
+  if [ -n "$PORT" ] && curl -sf "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then break; fi
+  PORT=""
+  kill -0 "$BRIDGE_PID" 2>/dev/null || break
+  sleep 0.1
+done
+if [ -z "$PORT" ]; then
+  echo "claude-gemini: the bridge did not start. Last lines of $LOG:" >&2
+  tail -5 "$LOG" >&2
+  exit 1
+fi
+
+# Start on Gemini unless the caller picked a model.
+MODEL_ARGS=(--model "$DEFAULT_MODEL")
+for arg in "$@"; do
+  case "$arg" in --model|--model=*) MODEL_ARGS=() ;; esac
+done
+
+# Not `exec`: this script must stay alive to stop the bridge afterwards.
+ANTHROPIC_BASE_URL="http://127.0.0.1:$PORT/$TOKEN" \
+  claude ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} "$@"
