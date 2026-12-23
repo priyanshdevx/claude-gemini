@@ -10,7 +10,11 @@
 # Settings (environment variables, all optional):
 #   CLAUDE_GEMINI_MODEL   model to start on (default gemini-4-carbon)
 #   CLAUDE_GEMINI_PORT    port to try first (default 4099; a free port is used if it is taken)
-#   BRIDGE_SEARCH_MODEL   Claude model that runs WebSearch while Gemini is active (default claude-sonnet-5-5)
+#   CLAUDE_GEMINI_HAIKU_MODEL  model for Claude Code's "haiku" jobs (small background tasks, and
+#                         subagents that ask for haiku). Default gemini-4-hydrogen. Set it to
+#                         "claude" to keep Claude Haiku.
+#   BRIDGE_SEARCH_MODEL   model that runs WebSearch while Gemini is active. Default: the same Gemini
+#                         model, with Google Search. A claude-* name uses that Claude model instead.
 #   CLAUDE_GEMINI_HOME    where the bridge lives (default ~/.claude-gemini)
 #
 # The Gemini API key comes from macOS Keychain (service name: gemini-api-key), or else from the
@@ -99,6 +103,14 @@ MODEL_ARGS=(--model "$DEFAULT_MODEL")
 for arg in "$@"; do
   case "$arg" in --model|--model=*) MODEL_ARGS=() ;; esac
 done
+
+# Claude Code's "haiku" slot runs on Gemini too. This is set only for this Claude Code process,
+# so plain `claude` keeps Claude Haiku.
+HAIKU_MODEL="${CLAUDE_GEMINI_HAIKU_MODEL:-gemini-4-hydrogen}"
+case "$HAIKU_MODEL" in
+  claude) ;;
+  *) export ANTHROPIC_DEFAULT_HAIKU_MODEL="$HAIKU_MODEL" ;;
+esac
 
 # Not `exec`: this script must stay alive to stop the bridge afterwards.
 ANTHROPIC_BASE_URL="http://127.0.0.1:$PORT/$TOKEN" \

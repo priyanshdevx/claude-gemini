@@ -1,0 +1,102 @@
+{
+  "status": "completed",
+  "usage": {
+    "total_input_tokens": 237,
+    "total_cached_tokens": 0,
+    "total_output_tokens": 252,
+    "total_thought_tokens": 326,
+    "grounding_tool_count": [
+      {
+        "type": "google_search",
+        "count": 2
+      }
+    ]
+  },
+  "steps": [
+    {
+      "id": "call_17208579268990946885",
+      "signature": "sig",
+      "type": "google_search_call",
+      "arguments": {
+        "queries": [
+          "Node js 24 LTS release date"
+        ]
+      },
+      "search_type": "web_search"
+    },
+    {
+      "call_id": "call_17208579268990946885",
+      "signature": "sig",
+      "type": "google_search_result",
+      "result": [
+        {
+          "search_suggestions": "<div>suggestions</div>"
+        }
+      ]
+    },
+    {
+      "id": "call_15897188889918440635",
+      "signature": "sig",
+      "type": "google_search_call",
+      "arguments": {
+        "queries": [
+          "\"Node.js 24.11.0\" LTS release date"
+        ]
+      },
+      "search_type": "web_search"
+    },
+    {
+      "call_id": "call_15897188889918440635",
+      "signature": "sig",
+      "type": "google_search_result",
+      "result": [
+        {
+          "search_suggestions": "<div>suggestions</div>"
+        }
+      ]
+    },
+    {
+      "signature": "sig",
+      "type": "thought"
+    },
+    {
+      "content": [
+        {
+          "text": "Node.js 24 (codename **\"Krypton\"**) officially entered Long-Term Support (LTS) on **October 28, 2025**, with the release of **Node.js 24.11.0**.\n\n### Key Lifecycle Dates for Node.js 24\n* **Initial Release (Current):** May 6, 2025 (v24.0.0)\n* **Active LTS Start:** October 28, 2025 (v24.11.0)\n* **Maintenance LTS Start:** October 20, 2026\n* **End-of-Life (EOL):** April 30, 2028",
+          "annotations": [
+            {
+              "start_index": 0,
+              "end_index": 143,
+              "url": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/R0",
+              "title": "nodejs.org",
+              "type": "url_citation"
+            },
+            {
+              "start_index": 187,
+              "end_index": 239,
+              "url": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/R1",
+              "title": "nodejs.org",
+              "type": "url_citation"
+            },
+            {
+              "start_index": 242,
+              "end_index": 291,
+              "url": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/R2",
+              "title": "nodejs.org",
+              "type": "url_citation"
+            },
+            {
+              "start_index": 294,
+              "end_index": 337,
+              "url": "https://vertexaisearch.cloud.google.com/grounding-api-redirect/R0",
+              "title": "herodevs.com",
+              "type": "url_citation"
+            }
+          ],
+          "type": "text"
+        }
+      ],
+      "type": "model_output"
+    }
+  ]
+}

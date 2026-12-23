@@ -129,7 +129,14 @@ claude-gemini  ->  Claude Code  ->  local bridge (127.0.0.1)  ->  claude-*  mode
   stops when Claude Code exits.
 - It listens only on 127.0.0.1, behind a random token for each session. The Gemini key goes only to the bridge.
 - Claude requests are passed to Anthropic byte for byte, with your own login.
-- WebSearch while Gemini is active runs on `claude-sonnet-5-5`, because the search runs on Anthropic's servers.
+- **WebSearch** while Gemini is active runs on Gemini with Google Search. Claude's own search runs on Anthropic's
+  servers, so the bridge answers in the same format instead. It gives Claude Code the search queries, the source links
+  and Gemini's summary. Google returns sources as redirect links named after the site. The bridge turns them into the
+  real page addresses, so Claude Code can open them with WebFetch.
+- **Claude Code's "haiku" jobs** also run on Gemini (`gemini-4-hydrogen`). These are small background tasks and
+  subagents that ask for Haiku. The setting applies only inside `claude-gemini`, so plain `claude` keeps Claude Haiku.
+- So in a session on Gemini, no model request goes to Anthropic. The only request that does is Claude Code's start-up
+  connection check, and it uses no model. Claude models are used only when you choose one, for example `/model opus`.
 - Gemini rejects a tool call's follow-up unless its "thought signatures" are sent back. The bridge saves them in
   `~/.claude-gemini/thoughts.jsonl`.
 
@@ -145,6 +152,15 @@ claude-gemini  ->  Claude Code  ->  local bridge (127.0.0.1)  ->  claude-*  mode
   plain Claude with `claude --model opus`.
 - **Not shown.** Gemini's thinking does not appear in Claude Code.
 - **Context.** Claude Code assumes a 1M-token window for Gemini models, which matches Gemini.
+- **Web search on Gemini.**
+  - Google bills each search query the model runs. Paid-tier projects have a default limit of 1,500 searches a day.
+  - Google gives only the site name for each source, not the page title.
+  - `allowed_domains` and `blocked_domains` are sent to Gemini as instructions, and the bridge also filters the
+    source list.
+  - Google's terms for Grounding with Google Search apply.
+  - To use Claude's search instead, set `BRIDGE_SEARCH_MODEL=claude-sonnet-5-5`.
+- **`/model haiku`** inside `claude-gemini` means `gemini-4-hydrogen`. To keep Claude Haiku there, set
+  `CLAUDE_GEMINI_HAIKU_MODEL=claude`.
 
 ## Settings
 
@@ -152,7 +168,8 @@ claude-gemini  ->  Claude Code  ->  local bridge (127.0.0.1)  ->  claude-*  mode
 |---|---|---|
 | `CLAUDE_GEMINI_MODEL` | `gemini-4-carbon` | Model to start on |
 | `CLAUDE_GEMINI_PORT` | `4099` | Port to try first (a free one is used if it is taken) |
-| `BRIDGE_SEARCH_MODEL` | `claude-sonnet-5-5` | Claude model that runs WebSearch while Gemini is active |
+| `CLAUDE_GEMINI_HAIKU_MODEL` | `gemini-4-hydrogen` | Model for Claude Code's "haiku" jobs. `claude` keeps Claude Haiku |
+| `BRIDGE_SEARCH_MODEL` | (the model the search request asks for) | Model for WebSearch while Gemini is active. A `gemini-*` name searches with Google; a `claude-*` name uses Claude's own search |
 | `CLAUDE_GEMINI_HOME` | `~/.claude-gemini` | Where the bridge and its files live |
 
 ## Troubleshooting

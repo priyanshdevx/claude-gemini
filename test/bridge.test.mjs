@@ -9,6 +9,7 @@ import path from 'node:path';
 import {
   isGeminiModel, toInteraction, fromInteraction, StreamTranslator, parseSseChunk,
   ThoughtCache, DUMMY_SIGNATURE, createServer,
+  toSearchInteraction, fromSearchInteraction, messageSseBody,
 } from '../bridge.mjs';
 
 const fixture = (name) => fs.readFileSync(new URL(`./fixtures/${name}`, import.meta.url), 'utf8');
@@ -164,4 +165,110 @@ test('server: refuses requests without the bridge token, answers count_tokens fo
   } finally {
     server.close();
   }
+});
+
+// ---- WebSearch on Gemini ----
+// The request Claude Code's WebSearch tool sends (recorded from Claude Code 2.1.357).
+const searchRequest = (extra = {}) => ({
+  model: 'gemini-4-carbon',
+  max_tokens: 32000,
+  stream: true,
+  system: [{ type: 'text', text: 'You run a web search for another Claude model. Search once, then reply with a brief summary of the results.' }],
+  tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 8, ...extra }],
+  tool_choice: { type: 'auto' },
+  messages: [{ role: 'user', content: [{ type: 'text', text: 'Perform a web search for the query: Node.js 24 LTS release date' }] }],
+});
+const R = 'https://vertexaisearch.cloud.google.com/grounding-api-redirect/';
+// Stands in for the HEAD requests: R0 and R1 resolve, R2 does not.
+const fakeResolve = async (urls) => new Map(urls.map((u) => [u, { [R + 'R0']: 'https://nodejs.org/en/blog/release/v24.11.0', [R + 'R1']: 'https://endoflife.date/nodejs' }[u] || u]));
+
+test('search request: Google Search tool, date and domain rules in the instructions', () => {
+  const req = toSearchInteraction(searchRequest({ allowed_domains: ['nodejs.org'], blocked_domains: ['example.com'] }), 'gemini-4-hydrogen', {
+    maxOutput: 65536,
+    today: new Date('2026-12-23T10:00:00Z'),
+  });
+  assert.equal(req.model, 'gemini-4-hydrogen');
+  assert.deepEqual(req.tools, [{ type: 'google_search' }]);
+  assert.equal(req.generation_config.tool_choice, undefined);
+  assert.match(req.system_instruction, /^You run a web search/);
+  assert.match(req.system_instruction, /Today's date is 2026-12-23\./);
+  assert.match(req.system_instruction, /Use only sources from these domains: nodejs\.org\./);
+  assert.match(req.system_instruction, /Never use sources from these domains: example\.com\./);
+  assert.equal(req.input[0].type, 'user_input');
+});
+
+test('search response: query, real source links without repeats, summary, billed search count', async () => {
+  const inter = JSON.parse(fixture('search.json'));
+  const msg = await fromSearchInteraction(inter, 'gemini-4-carbon', { resolve: fakeResolve });
+  assert.deepEqual(msg.content.map((b) => b.type), ['server_tool_use', 'web_search_tool_result', 'text']);
+  const [use, result, text] = msg.content;
+  assert.equal(use.name, 'web_search');
+  assert.equal(use.input.query, 'Node js 24 LTS release date; "Node.js 24.11.0" LTS release date');
+  assert.equal(result.tool_use_id, use.id);
+  assert.deepEqual(result.content.map((r) => r.url), ['https://nodejs.org/en/blog/release/v24.11.0', 'https://endoflife.date/nodejs', R + 'R2']);
+  assert.ok(result.content.every((r) => r.type === 'web_search_result' && r.title));
+  assert.match(text.text, /Node\.js 24/);
+  assert.equal(msg.stop_reason, 'end_turn');
+  assert.equal(msg.usage.server_tool_use.web_search_requests, 2);
+  assert.equal(msg.usage.output_tokens, 252 + 326);
+});
+
+test('search response: allowed and blocked domains filter the sources', async () => {
+  const inter = JSON.parse(fixture('search.json'));
+  const only = await fromSearchInteraction(inter, 'gemini-4-carbon', { resolve: fakeResolve, allowed: ['endoflife.date'] });
+  assert.deepEqual(only.content[1].content.map((r) => r.url), ['https://endoflife.date/nodejs']);
+  const not = await fromSearchInteraction(inter, 'gemini-4-carbon', { resolve: fakeResolve, blocked: ['nodejs.org'] });
+  assert.deepEqual(not.content[1].content.map((r) => r.url), ['https://endoflife.date/nodejs']);
+});
+
+test('search response: no search made still gives a well-formed answer', async () => {
+  const msg = await fromSearchInteraction({ status: 'completed', steps: [{ type: 'model_output', content: [{ type: 'text', text: 'No search needed.' }] }] }, 'gemini-4-carbon', {
+    fallbackQuery: 'what is 2+2',
+    resolve: fakeResolve,
+  });
+  assert.equal(msg.content[0].input.query, 'what is 2+2');
+  assert.deepEqual(msg.content[1].content, []);
+  assert.equal(msg.usage.server_tool_use.web_search_requests, 0);
+});
+
+test('server: WebSearch on a Gemini model streams Anthropic web_search blocks', async () => {
+  const realFetch = globalThis.fetch;
+  let sent;
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).includes('generativelanguage.googleapis.com')) {
+      sent = JSON.parse(opts.body);
+      return new Response(fixture('search.json'), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (String(url).startsWith(R)) return new Response(null, { status: 302, headers: { location: 'https://nodejs.org/x' } });
+    return realFetch(url, opts);
+  };
+  const server = createServer({ key: 'unused', token: 'secret', cache: memCache() });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  try {
+    const r = await realFetch(`http://127.0.0.1:${server.address().port}/secret/v1/messages?beta=true`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(searchRequest()),
+    });
+    assert.equal(r.status, 200);
+    assert.deepEqual(sent.tools, [{ type: 'google_search' }]);
+    assert.equal(sent.model, 'gemini-4-carbon');
+    const events = (await r.text()).split('\n').filter((l) => l.startsWith('data: ')).map((l) => JSON.parse(l.slice(6)));
+    assert.equal(events[0].type, 'message_start');
+    assert.equal(events.at(-1).type, 'message_stop');
+    const starts = events.filter((e) => e.type === 'content_block_start').map((e) => e.content_block.type);
+    assert.deepEqual(starts, ['server_tool_use', 'web_search_tool_result', 'text']);
+    const result = events.find((e) => e.content_block?.type === 'web_search_tool_result').content_block;
+    assert.ok(result.content.length > 0 && result.content.every((x) => x.url === 'https://nodejs.org/x'));
+    const query = events.find((e) => e.delta?.type === 'input_json_delta').delta.partial_json;
+    assert.match(JSON.parse(query).query, /Node js 24/);
+    assert.equal(events.find((e) => e.type === 'message_delta').usage.server_tool_use.web_search_requests, 2);
+  } finally {
+    globalThis.fetch = realFetch;
+    server.close();
+  }
+});
+
+test('stream body helper: every block opens, carries its data, and closes', () => {
+  const out = messageSseBody({ content: [{ type: 'text', text: 'hi' }], stop_reason: 'end_turn', usage: { output_tokens: 1 } });
+  const types = out.split('\n').filter((l) => l.startsWith('event: ')).map((l) => l.slice(7));
+  assert.deepEqual(types, ['content_block_start', 'content_block_delta', 'content_block_stop', 'message_delta', 'message_stop']);
 });

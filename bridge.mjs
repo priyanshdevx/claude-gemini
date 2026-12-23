@@ -6,15 +6,17 @@
 //     Anthropic's Messages API to Google's Interactions API and the answer is translated back.
 //   - Every other request (Claude models, background jobs, other endpoints) is passed through
 //     to api.anthropic.com byte for byte, with the user's own login token.
-//   - A WebSearch request made while a Gemini model is active is sent to a Claude model, because
-//     the search runs on Anthropic's servers.
+//   - A WebSearch request made while a Gemini model is active runs on Gemini with Google Search,
+//     and the answer comes back in the format of Anthropic's server-side web_search tool.
 //
 // No dependencies. Node 20+. Run by ~/.local/bin/claude-gemini, which supplies:
 //   GEMINI_API_KEY    Gemini API key (read from Keychain by the wrapper)
 //   BRIDGE_TOKEN      random secret; requests must start with /<token>/ (keeps other local programs out)
 //   BRIDGE_PORT       port to try first (default 4099); a free port is used if it is taken
 //   BRIDGE_PORT_FILE  file to write the chosen port to
-//   BRIDGE_SEARCH_MODEL  Claude model that runs WebSearch (default claude-sonnet-5-5)
+//   BRIDGE_SEARCH_MODEL  model that runs WebSearch while Gemini is active. Unset: the same Gemini
+//                     model as the request. A gemini-* name: that Gemini model. A claude-* name:
+//                     that Claude model, with Anthropic's own search.
 //
 // Secrets: the Gemini key and the Authorization header are never logged.
 
@@ -375,6 +377,191 @@ const errorType = (status) =>
   ({ 400: 'invalid_request_error', 401: 'authentication_error', 403: 'permission_error', 404: 'not_found_error', 413: 'request_too_large', 429: 'rate_limit_error' })[status] ||
   (status >= 500 ? 'api_error' : 'invalid_request_error');
 
+// ---------------------------------------------------------------------------------------------
+// WebSearch on Gemini. Claude Code's WebSearch tool makes one request with Anthropic's
+// server-side web_search tool. The bridge runs that request on Gemini with Google Search and
+// answers in Anthropic's format: a server_tool_use block with the query, a
+// web_search_tool_result block with the sources, and Gemini's summary as text.
+// ---------------------------------------------------------------------------------------------
+export const isWebSearchTool = (t) => typeof t?.type === 'string' && t.type.startsWith('web_search');
+
+const GROUNDING_REDIRECT = /^https:\/\/vertexaisearch\.cloud\.google\.com\/grounding-api-redirect\//;
+
+function hostOf(u) {
+  try {
+    return new URL(u).hostname.toLowerCase().replace(/^www\./, '');
+  } catch {
+    return '';
+  }
+}
+
+function onDomain(host, domain) {
+  const d = String(domain).toLowerCase().replace(/^[a-z]+:\/\//, '').replace(/\/.*$/, '').replace(/^www\./, '');
+  return Boolean(d) && (host === d || host.endsWith('.' + d));
+}
+
+function lastUserText(body) {
+  const m = [...(body.messages || [])].reverse().find((x) => x.role === 'user');
+  if (!m) return '';
+  const text = typeof m.content === 'string' ? m.content : (m.content || []).filter((b) => b.type === 'text').map((b) => b.text).join(' ');
+  return text.replace(/^Perform a web search for the query:\s*/i, '').trim();
+}
+
+export function toSearchInteraction(body, model, { maxOutput = FALLBACK_MAX_OUTPUT, today = new Date() } = {}) {
+  const ws = (body.tools || []).find(isWebSearchTool) || {};
+  // Only the search tool: Claude Code sends no other tools with a WebSearch request.
+  const req = toInteraction({ ...body, model, tools: [] }, { maxOutput });
+  req.tools = [{ type: 'google_search' }];
+  // Google Search has no domain filter, so the domains go into the instructions, and the
+  // sources are filtered again afterwards.
+  const notes = [`Today's date is ${today.toISOString().slice(0, 10)}.`];
+  if (ws.allowed_domains?.length) notes.push(`Use only sources from these domains: ${ws.allowed_domains.join(', ')}.`);
+  if (ws.blocked_domains?.length) notes.push(`Never use sources from these domains: ${ws.blocked_domains.join(', ')}.`);
+  req.system_instruction = [req.system_instruction, notes.join(' ')].filter(Boolean).join('\n\n');
+  return req;
+}
+
+// Google gives each source as a redirect link titled with the site name. Turn the links into the
+// real page addresses (HEAD requests in parallel, 3 s at most); keep the redirect link on failure.
+export async function resolveSourceUrls(urls, { timeoutMs = 3000 } = {}) {
+  const out = new Map();
+  await Promise.all(
+    [...new Set(urls)].map(async (u) => {
+      out.set(u, u);
+      if (!GROUNDING_REDIRECT.test(u)) return;
+      try {
+        const r = await fetch(u, { method: 'HEAD', redirect: 'manual', signal: AbortSignal.timeout(timeoutMs) });
+        const loc = r.headers.get('location');
+        if (r.status >= 300 && r.status < 400 && loc && /^https?:\/\//.test(loc)) out.set(u, loc);
+      } catch { /* keep the redirect link */ }
+    }),
+  );
+  return out;
+}
+
+export async function fromSearchInteraction(inter, model, { allowed = [], blocked = [], fallbackQuery = '', resolve = resolveSourceUrls } = {}) {
+  const queries = [];
+  const texts = [];
+  const cites = [];
+  for (const s of inter.steps || []) {
+    if (s.type === 'google_search_call') {
+      const a = s.arguments || {};
+      for (const q of [].concat(a.queries || [], a.query || [])) if (q) queries.push(q);
+    } else if (s.type === 'model_output') {
+      for (const c of s.content || []) {
+        if (c.type !== 'text' || !c.text) continue;
+        texts.push(c.text);
+        for (const a of c.annotations || []) if (a.type === 'url_citation' && a.url) cites.push(a);
+      }
+    }
+  }
+  const real = cites.length ? await resolve(cites.map((a) => a.url)) : new Map();
+  const seen = new Set();
+  const results = [];
+  for (const a of cites) {
+    const url = real.get(a.url) || a.url;
+    if (seen.has(url)) continue;
+    seen.add(url);
+    const host = GROUNDING_REDIRECT.test(url) ? String(a.title || '').toLowerCase().replace(/^www\./, '') : hostOf(url);
+    if (allowed.length && !allowed.some((d) => onDomain(host, d))) continue;
+    if (blocked.some((d) => onDomain(host, d))) continue;
+    results.push({ type: 'web_search_result', title: a.title || host || url, url, encrypted_content: '', page_age: null });
+  }
+  const billed = (inter.usage?.grounding_tool_count || []).find((g) => g.type === 'google_search')?.count;
+  const usage = { ...usageOf(inter.usage), server_tool_use: { web_search_requests: billed ?? queries.length } };
+  const id = 'srvtoolu_gemini_' + crypto.randomBytes(12).toString('hex');
+  const content = [
+    { type: 'server_tool_use', id, name: 'web_search', input: { query: queries.join('; ') || fallbackQuery } },
+    { type: 'web_search_tool_result', tool_use_id: id, content: results },
+  ];
+  const text = texts.join('');
+  if (text) content.push({ type: 'text', text });
+  return {
+    id: newMessageId(),
+    type: 'message',
+    role: 'assistant',
+    model,
+    content,
+    stop_reason: inter.status === 'incomplete' ? 'max_tokens' : 'end_turn',
+    stop_sequence: null,
+    usage,
+  };
+}
+
+// A whole message as Anthropic stream events, without message_start (sent earlier, see below).
+export function messageSseBody(msg) {
+  let out = '';
+  msg.content.forEach((b, index) => {
+    if (b.type === 'text') {
+      out += sse('content_block_start', { index, content_block: { type: 'text', text: '' } });
+      out += sse('content_block_delta', { index, delta: { type: 'text_delta', text: b.text } });
+    } else if (b.type === 'server_tool_use' || b.type === 'tool_use') {
+      out += sse('content_block_start', { index, content_block: { ...b, input: {} } });
+      out += sse('content_block_delta', { index, delta: { type: 'input_json_delta', partial_json: JSON.stringify(b.input) } });
+    } else {
+      out += sse('content_block_start', { index, content_block: b });
+    }
+    out += sse('content_block_stop', { index });
+  });
+  out += sse('message_delta', { delta: { stop_reason: msg.stop_reason, stop_sequence: null }, usage: msg.usage });
+  out += sse('message_stop', {});
+  return out;
+}
+
+async function searchOnGemini(body, res, { key, limits, model }) {
+  const t0 = Date.now();
+  const ws = (body.tools || []).find(isWebSearchTool) || {};
+  const ireq = toSearchInteraction(body, model, { maxOutput: limits.get(geminiName(model)) || FALLBACK_MAX_OUTPUT });
+  const stream = body.stream === true;
+  const abort = new AbortController();
+  let ping;
+  res.on('close', () => {
+    abort.abort();
+    clearInterval(ping);
+  });
+  if (stream) {
+    // A search takes several seconds: open the stream now and keep it alive with pings.
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+    res.write(sse('message_start', {
+      message: { id: newMessageId(), type: 'message', role: 'assistant', model, content: [], stop_reason: null, stop_sequence: null, usage: usageOf() },
+    }));
+    ping = setInterval(() => res.write(sse('ping', {})), 5000);
+  }
+  const fail = (status, type, message) => {
+    clearInterval(ping);
+    log({ route: 'search', model, status, ms: Date.now() - t0, error: message.slice(0, 300) });
+    if (!stream) return sendJson(res, status, anthropicError(type, message));
+    res.end(sse('error', { error: { type, message } }));
+  };
+  let inter;
+  try {
+    const up = await fetch(`${GEMINI_BASE}/interactions`, {
+      method: 'POST',
+      headers: { 'x-goog-api-key': key, 'content-type': 'application/json' },
+      body: JSON.stringify(ireq),
+      signal: abort.signal,
+    });
+    if (!up.ok) return fail(up.status, errorType(up.status), 'Gemini search: ' + geminiErrorMessage(await up.text(), up.status));
+    inter = await up.json();
+  } catch (e) {
+    if (abort.signal.aborted) return clearInterval(ping);
+    return fail(502, 'api_error', 'bridge could not reach Gemini: ' + e.message);
+  }
+  if (inter.status === 'failed') {
+    return fail(500, 'api_error', 'Gemini search: ' + ((inter.errors || []).map((e) => e.message).join('; ') || 'interaction failed'));
+  }
+  const msg = await fromSearchInteraction(inter, model, {
+    allowed: ws.allowed_domains || [],
+    blocked: ws.blocked_domains || [],
+    fallbackQuery: lastUserText(body),
+  });
+  clearInterval(ping);
+  const { server_tool_use, ...usage } = msg.usage;
+  log({ route: 'search', model, status: 200, ms: Date.now() - t0, searches: server_tool_use.web_search_requests, sources: msg.content[1].content.length, ...usage });
+  if (!stream) return sendJson(res, 200, msg);
+  res.end(messageSseBody(msg));
+}
+
 function sendJson(res, status, obj) {
   const body = JSON.stringify(obj);
   res.writeHead(status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
@@ -489,7 +676,7 @@ async function callGemini(body, res, { key, cache, limits }) {
   log({ route: 'gemini', model, status: 200, stream: true, ms: Date.now() - t0, tools: tr.toolIds.length, ...usageOf(lastUsage) });
 }
 
-export function createServer({ key, token, cache, limits = new Map(), searchModel = 'claude-sonnet-5-5' }) {
+export function createServer({ key, token, cache, limits = new Map(), searchModel = '' }) {
   return http.createServer(async (req, res) => {
     try {
       let url = req.url || '/';
@@ -513,11 +700,14 @@ export function createServer({ key, token, cache, limits = new Map(), searchMode
         // Estimate: about 4 characters per token.
         return sendJson(res, 200, { input_tokens: Math.ceil(buf.length / 4) });
       }
-      // WebSearch is an Anthropic server-side tool: run that one request on a Claude model.
-      if ((body.tools || []).some((t) => typeof t.type === 'string' && t.type.startsWith('web_search'))) {
+      // WebSearch: Anthropic's search tool runs on Anthropic's servers. Run it on Gemini with
+      // Google Search, or, if BRIDGE_SEARCH_MODEL names a Claude model, on that Claude model.
+      if ((body.tools || []).some(isWebSearchTool)) {
+        const model = searchModel || body.model;
+        if (isGeminiModel(model)) return await searchOnGemini(body, res, { key, limits, model: geminiName(model) });
         const original = body.model;
-        body.model = searchModel;
-        return passthrough(req, res, url, Buffer.from(JSON.stringify(body)), 'search', `${original} -> ${searchModel}`);
+        body.model = model;
+        return passthrough(req, res, url, Buffer.from(JSON.stringify(body)), 'search', `${original} -> ${model}`);
       }
       return await callGemini(body, res, { key, cache, limits });
     } catch (e) {
@@ -555,7 +745,7 @@ async function main() {
     token: process.env.BRIDGE_TOKEN || '',
     cache,
     limits,
-    searchModel: process.env.BRIDGE_SEARCH_MODEL || 'claude-sonnet-5-5',
+    searchModel: process.env.BRIDGE_SEARCH_MODEL || '',
   });
   // Long Gemini turns can take minutes: switch off Node's default request timeouts.
   server.requestTimeout = 0;
