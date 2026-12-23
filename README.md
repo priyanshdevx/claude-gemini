@@ -11,18 +11,94 @@ of a chat. Plain `claude` is not changed.
 - **Your own Gemini API key** from a Google Cloud project with **billing turned on**. Don't share keys: all usage is
   charged to the key's project. On Google's free tier, your prompts and code may be used to improve Google's products.
 
-## Install
+## Setup
+
+### 1. Get the code
 
 ```bash
 git clone https://github.com/priyanshdevx/claude-gemini.git
 cd claude-gemini
-./install.sh                              # asks you to paste your Gemini API key
-# or, to create a Gemini-only key in your own GCP project with gcloud:
+```
+
+### 2. Install with your Gemini key
+
+Pick the case that fits you.
+
+**A. You already have a Gemini API key (Mac)**
+
+```bash
+./install.sh
+```
+
+When the installer asks, paste your key. What you paste is hidden. The installer saves it in macOS Keychain under the
+name `gemini-api-key`. If a key is already saved there under that name, it is used and you are not asked.
+
+You can get a key from Google AI Studio, or from the Google Cloud console under APIs & Services › Credentials. Use a
+project with billing turned on.
+
+**B. You need a new key, and you have a GCP project with billing on (Mac)**
+
+```bash
 ./install.sh --create-key YOUR_GCP_PROJECT_ID
 ```
 
-The installer checks Node and Claude Code and runs the offline tests. It copies two files, saves your key in
-Keychain, and makes one tiny test call to Gemini. You can run it again to update.
+This needs the `gcloud` CLI, logged in. The installer turns on the Gemini API in your project and creates a key that
+works only for the Gemini API, named `claude-gemini (<your user name>)`. It then saves the key in Keychain. It also
+prints the key's resource name and the command to delete it later.
+
+**C. Linux**
+
+Add this line to your shell profile (`~/.bashrc` or `~/.zshrc`), then open a new terminal:
+
+```bash
+export GEMINI_API_KEY=your-key
+```
+
+Then run `./install.sh`. The `claude-gemini` command reads the key from that variable, passes it only to the bridge,
+and removes it from Claude Code's environment.
+
+### 3. What the installer does
+
+1. Checks for Node.js 20 or newer, Claude Code and curl.
+2. Runs the offline tests.
+3. Copies `claude-gemini` to `~/.local/bin` and `bridge.mjs` to `~/.claude-gemini`. If `~/.local/bin` is not on your
+   PATH, it tells you the line to add.
+4. Saves or creates your key, as above.
+5. Makes one tiny test call to `gemini-4-carbon`. A new key can take a minute to start working, so it tries up to
+   6 times, 10 seconds apart.
+
+You can run `./install.sh` again at any time to update. It replaces the files and keeps your key, log and settings.
+To update the code first, run `git pull`.
+
+### 4. Check it works
+
+```bash
+claude-gemini -p "Reply with exactly: ok"
+```
+
+You should see `ok`. Then start a normal session with `claude-gemini`.
+
+### Change your key later
+
+On a Mac:
+
+```bash
+security add-generic-password -U -a "$USER" -s gemini-api-key -w
+```
+
+`-U` replaces the saved key, and the command asks for the new one. On Linux, change `GEMINI_API_KEY` in your shell
+profile.
+
+### Problems with a key
+
+| Problem | What you see | Fix |
+|---|---|---|
+| The key is from AI Studio's **free tier** | It works, but Google may use your prompts and code to improve its products. Free-tier request limits are low, so long tasks hit errors and slow retries. | Use a key from a project with billing turned on |
+| `gemini-4-carbon` is not offered to your project | The installer warns with Google's message, for example "no longer available to new users" | Pick another model: `export CLAUDE_GEMINI_MODEL=gemini-4-hydrogen` |
+| The key is restricted to other Google APIs | The test call fails with 403 | Allow the "Generative Language API" on the key, or create a new key |
+| The key was just created | The test call fails for about a minute | Wait. The installer already retries. |
+| On a Mac, the key is only in `GEMINI_API_KEY` | The installer still asks you to paste it | Paste the same key once, and it is saved in Keychain |
+| `claude-gemini: no Gemini API key found` | `claude-gemini` stops before starting | Run `./install.sh` again, or set `GEMINI_API_KEY` |
 
 ## Use
 
@@ -81,7 +157,7 @@ claude-gemini  ->  Claude Code  ->  local bridge (127.0.0.1)  ->  claude-*  mode
 
 ## Troubleshooting
 
-- **"no Gemini API key found"**: run `./install.sh` again, or set `GEMINI_API_KEY`.
+- **Key problems**: see [Problems with a key](#problems-with-a-key).
 - **A Gemini error in Claude Code**: the message starts with `Gemini:` and comes from Google. For example, "no longer
   available to new users" means the model is not offered to your project, so pick another.
 - **"the bridge did not start"**: look at the end of `~/.claude-gemini/bridge.log`.
