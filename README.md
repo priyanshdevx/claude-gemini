@@ -111,8 +111,14 @@ Inside a session:
 
 | Type | What happens |
 |---|---|
+| `/model` | Opens the menu. It lists the Claude models first, then the Gemini models (Carbon, Hydrogen, Helium, Neon, 3.8 Flash) |
 | `/model opus` | Switch to Claude (your normal login) |
-| `/model gemini-4-carbon` | Switch to Gemini (any `gemini-*` model name works) |
+| `/model gemini-4-carbon` | Switch to Gemini (any `gemini-*` model name works, listed in the menu or not) |
+
+In the menu, the Haiku row reads "Gemini 4 Hydrogen", because Claude Code's haiku jobs run on it in `claude-gemini`.
+To choose which Gemini models the menu lists, set `CLAUDE_GEMINI_MODELS`, for example
+`export CLAUDE_GEMINI_MODELS="gemini-4-carbon gemini-4-helium"`. The menu change applies only inside `claude-gemini`.
+Plain `claude` keeps its normal menu.
 
 When you switch mid-chat, Claude Code asks "Switch model?". Press Enter to confirm.
 To resume a Gemini session, use `claude-gemini --resume <id>`, not `claude --resume`.
@@ -168,6 +174,7 @@ claude-gemini  ->  Claude Code  ->  local bridge (127.0.0.1)  ->  claude-*  mode
 |---|---|---|
 | `CLAUDE_GEMINI_MODEL` | `gemini-4-carbon` | Model to start on |
 | `CLAUDE_GEMINI_PORT` | `4099` | Port to try first (a free one is used if it is taken) |
+| `CLAUDE_GEMINI_MODELS` | `gemini-4-carbon gemini-4-hydrogen gemini-4-helium gemini-4-neon gemini-3.8-flash` | Gemini models listed in the `/model` menu, separated by spaces |
 | `CLAUDE_GEMINI_HAIKU_MODEL` | `gemini-4-hydrogen` | Model for Claude Code's "haiku" jobs. `claude` keeps Claude Haiku |
 | `BRIDGE_SEARCH_MODEL` | (the model the search request asks for) | Model for WebSearch while Gemini is active. A `gemini-*` name searches with Google; a `claude-*` name uses Claude's own search |
 | `CLAUDE_GEMINI_HOME` | `~/.claude-gemini` | Where the bridge and its files live |

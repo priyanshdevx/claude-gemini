@@ -10,6 +10,9 @@
 # Settings (environment variables, all optional):
 #   CLAUDE_GEMINI_MODEL   model to start on (default gemini-4-carbon)
 #   CLAUDE_GEMINI_PORT    port to try first (default 4099; a free port is used if it is taken)
+#   CLAUDE_GEMINI_MODELS  Gemini models listed in the /model menu, separated by spaces
+#                         (default: gemini-4-carbon gemini-4-hydrogen gemini-4-helium gemini-4-neon
+#                         gemini-3.8-flash). Any gemini-* name also works with /model <name>.
 #   CLAUDE_GEMINI_HAIKU_MODEL  model for Claude Code's "haiku" jobs (small background tasks, and
 #                         subagents that ask for haiku). Default gemini-4-hydrogen. Set it to
 #                         "claude" to keep Claude Haiku.
@@ -109,9 +112,34 @@ done
 HAIKU_MODEL="${CLAUDE_GEMINI_HAIKU_MODEL:-gemini-4-hydrogen}"
 case "$HAIKU_MODEL" in
   claude) ;;
-  *) export ANTHROPIC_DEFAULT_HAIKU_MODEL="$HAIKU_MODEL" ;;
+  *) export ANTHROPIC_DEFAULT_HAIKU_MODEL="$HAIKU_MODEL"
+     # How the Haiku row of the /model menu reads, e.g. "Gemini 4 Hydrogen".
+     ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME="$(printf '%s' "$HAIKU_MODEL" | awk -F- '{ for (i = 1; i <= NF; i++) $i = toupper(substr($i, 1, 1)) substr($i, 2) } 1' OFS=' ')"
+     export ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME
+     export ANTHROPIC_DEFAULT_HAIKU_MODEL_DESCRIPTION="Gemini, faster. Also runs the haiku jobs and WebSearch" ;;
 esac
+
+# Claude Code's /model menu lists only Claude models it knows. Add the Gemini models after them
+# with the modelPicker setting. It is passed with --settings, so only this Claude Code process
+# sees it, and plain `claude` keeps its normal menu. A --settings of your own replaces it.
+GEMINI_MODELS="${CLAUDE_GEMINI_MODELS:-gemini-4-carbon gemini-4-hydrogen gemini-4-helium gemini-4-neon gemini-3.8-flash}"
+SETTINGS_ARGS=()
+for arg in "$@"; do
+  case "$arg" in --settings|--settings=*) GEMINI_MODELS="" ;; esac
+done
+if [ -n "$GEMINI_MODELS" ]; then
+  # shellcheck disable=SC2086 # one argument per model name
+  PICKER="$(node -e '
+    const notes = {
+      "gemini-4-carbon": "Gemini, the default model of claude-gemini",
+      "gemini-4-hydrogen": "Gemini, faster. Also runs the haiku jobs and WebSearch",
+      "gemini-4-helium": "Gemini, faster",
+    };
+    const label = (id) => id.split("-").map((w) => w[0].toUpperCase() + w.slice(1)).join(" ");
+    const options = process.argv.slice(1).map((model) => ({ model, label: label(model), description: notes[model] || "Gemini, through the claude-gemini bridge" }));
+    process.stdout.write(JSON.stringify({ modelPicker: { options } }));' $GEMINI_MODELS)" && SETTINGS_ARGS=(--settings "$PICKER")
+fi
 
 # Not `exec`: this script must stay alive to stop the bridge afterwards.
 ANTHROPIC_BASE_URL="http://127.0.0.1:$PORT/$TOKEN" \
-  claude ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} "$@"
+  claude ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} ${SETTINGS_ARGS[@]+"${SETTINGS_ARGS[@]}"} "$@"
