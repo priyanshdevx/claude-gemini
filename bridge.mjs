@@ -9,8 +9,15 @@
 //   - A WebSearch request made while a Gemini model is active runs on Gemini with Google Search,
 //     and the answer comes back in the format of Anthropic's server-side web_search tool.
 //
+// It reaches Gemini in one of two ways (BRIDGE_BACKEND):
+//   - gemini-api (default): the Gemini API with an API key, through the Interactions API.
+//   - vertex: Vertex AI in a Google Cloud project, with a Google login, through generateContent.
+//
 // No dependencies. Node 20+. Run by ~/.local/bin/claude-gemini, which supplies:
-//   GEMINI_API_KEY    Gemini API key (read from Keychain by the wrapper)
+//   GEMINI_API_KEY    Gemini API key (read from Keychain by the wrapper); not used with vertex
+//   BRIDGE_BACKEND    gemini-api or vertex
+//   BRIDGE_VERTEX_PROJECT   Google Cloud project for vertex
+//   BRIDGE_VERTEX_LOCATION  Vertex location for vertex (default global)
 //   BRIDGE_TOKEN      random secret; requests must start with /<token>/ (keeps other local programs out)
 //   BRIDGE_PORT       port to try first (default 4099); a free port is used if it is taken
 //   BRIDGE_PORT_FILE  file to write the chosen port to
@@ -26,6 +33,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
 const GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta';
@@ -111,6 +119,34 @@ function resultContent(content) {
   return out.length ? out : [{ type: 'text', text: '(no output)' }];
 }
 
+const messageBlocks = (m) => (typeof m.content === 'string' ? [{ type: 'text', text: m.content }] : m.content || []);
+
+// Claude Code 2.1.358 and later can load tools partway through a conversation: a message with
+// role "system" carries tool_addition blocks (and text), and tools marked defer_loading (such as
+// its DeferredToolPlaceholder) are not meant to be called until then. Gemini takes one tool list
+// per request, so the added tools join that list and deferred ones are left out.
+function functionTools(body) {
+  const top = (body.tools || []).filter((t) => !t.type || t.type === 'custom');
+  const tools = new Map();
+  for (const t of top) if (t.name && !t.defer_loading) tools.set(t.name, t);
+  for (const m of body.messages || []) {
+    for (const b of Array.isArray(m.content) ? m.content : []) {
+      if (b?.type !== 'tool_addition') continue;
+      const def = b.tool?.definition ?? b.tool;
+      const tool = def?.input_schema ? def : top.find((t) => t.name === def?.name);
+      if (tool?.name && !tools.has(tool.name)) tools.set(tool.name, tool);
+    }
+  }
+  return [...tools.values()];
+}
+
+// Text from a system message mid-conversation reaches Gemini as a system reminder in the user's
+// turn, the same way Claude Code passes other reminders.
+function systemMessageBlocks(blocks) {
+  const text = blocks.filter((b) => b.type === 'text' && b.text).map((b) => b.text).join('\n\n');
+  return text ? [{ type: 'text', text: `<system-reminder>\n${text}\n</system-reminder>` }] : [];
+}
+
 function assistantSteps(blocks, toolNames, cache) {
   const steps = [];
   const toolUses = blocks.filter((b) => b.type === 'tool_use');
@@ -171,8 +207,7 @@ export function toInteraction(body, { cache, maxOutput = FALLBACK_MAX_OUTPUT } =
   if (typeof body.temperature === 'number') gc.temperature = body.temperature;
   if (Array.isArray(body.stop_sequences) && body.stop_sequences.length) gc.stop_sequences = body.stop_sequences;
 
-  const tools = (body.tools || [])
-    .filter((t) => !t.type || t.type === 'custom')
+  const tools = functionTools(body)
     .map((t) => ({
       type: 'function',
       name: t.name,
@@ -188,8 +223,9 @@ export function toInteraction(body, { cache, maxOutput = FALLBACK_MAX_OUTPUT } =
 
   const toolNames = new Map();
   for (const m of body.messages || []) {
-    const blocks = typeof m.content === 'string' ? [{ type: 'text', text: m.content }] : m.content || [];
-    req.input.push(...(m.role === 'assistant' ? assistantSteps(blocks, toolNames, cache) : userSteps(blocks, toolNames)));
+    const blocks = messageBlocks(m);
+    if (m.role === 'assistant') req.input.push(...assistantSteps(blocks, toolNames, cache));
+    else req.input.push(...userSteps(m.role === 'system' ? systemMessageBlocks(blocks) : blocks, toolNames));
   }
   return req;
 }
@@ -351,6 +387,10 @@ export class StreamTranslator {
     this.finished = true;
     return sse('error', { error: { type: 'api_error', message } });
   }
+  // The upstream stream ended. A complete Interactions stream finishes on interaction.completed.
+  end() {
+    return [this.fail('Gemini stream ended before it finished')];
+  }
 }
 
 // Splits an SSE text buffer into parsed JSON events. Returns [events, rest].
@@ -367,6 +407,319 @@ export function parseSseChunk(buffer) {
     } catch { /* ignore a malformed event */ }
   }
   return [events, rest];
+}
+
+// An error from Gemini or the Google login, with the HTTP status and Anthropic error type to report.
+export class UpstreamError extends Error {
+  constructor(status, type, message) {
+    super(message);
+    this.status = status;
+    this.type = type;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Vertex AI backend (BRIDGE_BACKEND=vertex). The same Gemini models, reached through a Google
+// Cloud project: a Google login instead of an API key, and Vertex's generateContent format
+// instead of the Interactions API (which Vertex does not offer for these models).
+// ---------------------------------------------------------------------------------------------
+const newToolId = () => 'toolu_vtx_' + crypto.randomBytes(12).toString('hex');
+
+function vertexPart(b) {
+  const c = contentBlock(b);
+  if (!c) return null;
+  if (c.type === 'text') return { text: c.text };
+  if (c.data) return { inlineData: { mimeType: c.mime_type, data: c.data } };
+  if (c.uri) return { fileData: { mimeType: c.mime_type || (c.type === 'image' ? 'image/jpeg' : 'application/pdf'), fileUri: c.uri } };
+  return null;
+}
+
+function vertexToolConfig(tc) {
+  if (!tc || tc.type === 'auto') return undefined;
+  if (tc.type === 'any') return { functionCallingConfig: { mode: 'ANY' } };
+  if (tc.type === 'none') return { functionCallingConfig: { mode: 'NONE' } };
+  if (tc.type === 'tool' && tc.name) return { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: [tc.name] } };
+  return undefined;
+}
+
+function vertexModelTurn(blocks, toolNames, cache) {
+  const parts = [];
+  const toolUses = blocks.filter((b) => b.type === 'tool_use');
+  // Gemini needs the thought signature it gave each function call back on the next request.
+  // A turn the bridge has no signatures for (for example one Claude made) gets the placeholder
+  // on its first call, as Google documents.
+  const sigs = toolUses.length ? cache?.get(toolUses[0].id)?.vsigs : undefined;
+  let first = true;
+  for (const b of blocks) {
+    if (b.type === 'text' && b.text) parts.push({ text: b.text });
+    else if (b.type === 'tool_use') {
+      toolNames.set(b.id, b.name);
+      const part = { functionCall: { name: b.name, args: b.input ?? {} } };
+      const sig = sigs ? sigs[b.id] : first ? DUMMY_SIGNATURE : undefined;
+      if (sig) part.thoughtSignature = sig;
+      first = false;
+      parts.push(part);
+    }
+  }
+  return { role: 'model', parts };
+}
+
+function vertexUserTurn(blocks, toolNames) {
+  const responses = [];
+  const other = [];
+  for (const b of blocks) {
+    if (b.type === 'tool_result') {
+      const content = typeof b.content === 'string' ? [{ type: 'text', text: b.content }] : b.content || [];
+      const text = content.filter((c) => c.type === 'text' && c.text).map((c) => c.text).join('\n') || '(no output)';
+      const name = toolNames.get(b.tool_use_id) || 'unknown_tool';
+      responses.push({ functionResponse: { name, response: b.is_error ? { error: text } : { result: text } } });
+      // Images and documents from a tool result follow the function responses as normal parts.
+      for (const c of content) if (c.type !== 'text') { const p = vertexPart(c); if (p) other.push(p); }
+    } else {
+      const p = vertexPart(b);
+      if (p) other.push(p);
+    }
+  }
+  return { responses, other };
+}
+
+export function toVertex(body, { cache, maxOutput = FALLBACK_MAX_OUTPUT } = {}) {
+  const req = { contents: [] };
+  const system = systemText(body.system);
+  if (system) req.systemInstruction = { parts: [{ text: system }] };
+  const gc = { maxOutputTokens: Math.min(body.max_tokens || maxOutput, maxOutput) };
+  if (typeof body.temperature === 'number') gc.temperature = body.temperature;
+  if (Array.isArray(body.stop_sequences) && body.stop_sequences.length) gc.stopSequences = body.stop_sequences;
+  const fns = functionTools(body)
+    .map((t) => ({ name: t.name, description: t.description || '', parametersJsonSchema: t.input_schema || { type: 'object', properties: {} } }));
+  if (fns.length) {
+    req.tools = [{ functionDeclarations: fns }];
+    const tc = vertexToolConfig(body.tool_choice);
+    if (tc) req.toolConfig = tc;
+  }
+  req.generationConfig = gc;
+  const toolNames = new Map();
+  // Vertex refuses a turn in which text follows a function response (it answers "Requests ending
+  // with a model turn are not supported"). So the user's side between two model turns becomes two
+  // turns: the function responses first, then everything else.
+  let responses = [];
+  let other = [];
+  const flushUser = () => {
+    if (responses.length) req.contents.push({ role: 'user', parts: responses });
+    if (other.length) req.contents.push({ role: 'user', parts: other });
+    responses = [];
+    other = [];
+  };
+  for (const m of body.messages || []) {
+    const blocks = messageBlocks(m);
+    if (m.role === 'assistant') {
+      const turn = vertexModelTurn(blocks, toolNames, cache);
+      if (!turn.parts.length) continue;
+      flushUser();
+      const last = req.contents.at(-1);
+      if (last?.role === 'model') last.parts.push(...turn.parts);
+      else req.contents.push(turn);
+    } else {
+      const turn = vertexUserTurn(m.role === 'system' ? systemMessageBlocks(blocks) : blocks, toolNames);
+      responses.push(...turn.responses);
+      other.push(...turn.other);
+    }
+  }
+  flushUser();
+  return req;
+}
+
+export function vertexUsage(u = {}) {
+  const cached = u.cachedContentTokenCount || 0;
+  return {
+    input_tokens: Math.max(0, (u.promptTokenCount || 0) - cached),
+    output_tokens: (u.candidatesTokenCount || 0) + (u.thoughtsTokenCount || 0),
+    cache_read_input_tokens: cached,
+    cache_creation_input_tokens: 0,
+  };
+}
+
+function vertexStop(reason, hasTools) {
+  if (hasTools) return 'tool_use';
+  if (reason === 'MAX_TOKENS') return 'max_tokens';
+  return 'end_turn';
+}
+
+// Finish reasons that mean Gemini gave no usable answer when nothing came before them.
+const VERTEX_REFUSALS = new Set(['SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII', 'MALFORMED_FUNCTION_CALL', 'UNEXPECTED_TOOL_CALL', 'IMAGE_SAFETY', 'LANGUAGE', 'OTHER']);
+const refusalMessage = (reason, message) => `Gemini stopped without an answer (${reason})${message ? ': ' + message : ''}`;
+
+export function fromVertex(resp, model, cache) {
+  if (resp.promptFeedback?.blockReason && !resp.candidates?.length) {
+    throw new UpstreamError(400, 'invalid_request_error', refusalMessage(resp.promptFeedback.blockReason, resp.promptFeedback.blockReasonMessage));
+  }
+  const cand = resp.candidates?.[0] || {};
+  const content = [];
+  const vsigs = {};
+  const toolIds = [];
+  for (const p of cand.content?.parts || []) {
+    if (p.thought) continue;
+    if (p.functionCall) {
+      const id = newToolId();
+      toolIds.push(id);
+      if (p.thoughtSignature) vsigs[id] = p.thoughtSignature;
+      content.push({ type: 'tool_use', id, name: p.functionCall.name, input: p.functionCall.args || {} });
+    } else if (p.text) {
+      const last = content.at(-1);
+      if (last?.type === 'text') last.text += p.text;
+      else content.push({ type: 'text', text: p.text });
+    }
+  }
+  if (!content.length && VERTEX_REFUSALS.has(cand.finishReason)) {
+    throw new UpstreamError(500, 'api_error', refusalMessage(cand.finishReason, cand.finishMessage));
+  }
+  if (cache && toolIds.length && Object.keys(vsigs).length) cache.set(toolIds[0], { vsigs });
+  return {
+    id: newMessageId(),
+    type: 'message',
+    role: 'assistant',
+    model,
+    content,
+    stop_reason: vertexStop(cand.finishReason, toolIds.length > 0),
+    stop_sequence: null,
+    usage: vertexUsage(resp.usageMetadata),
+  };
+}
+
+// Turns Vertex streamGenerateContent chunks into Anthropic stream events.
+export class VertexStreamTranslator {
+  constructor(model, cache) {
+    this.model = model;
+    this.cache = cache;
+    this.next = 0;
+    this.textIdx = null;
+    this.toolIds = [];
+    this.vsigs = {};
+    this.usage = {};
+    this.finish = null;
+    this.answered = false;
+    this.finished = false;
+  }
+  start() {
+    return StreamTranslator.prototype.start.call(this);
+  }
+  #closeText(out) {
+    if (this.textIdx !== null) out.push(sse('content_block_stop', { index: this.textIdx }));
+    this.textIdx = null;
+  }
+  handle(chunk) {
+    const out = [];
+    if (chunk.error) return [this.fail('Gemini: ' + (chunk.error.message || 'stream error'))];
+    if (chunk.usageMetadata) this.usage = chunk.usageMetadata;
+    if (chunk.promptFeedback?.blockReason && !chunk.candidates?.length) {
+      return [this.fail(refusalMessage(chunk.promptFeedback.blockReason, chunk.promptFeedback.blockReasonMessage))];
+    }
+    const cand = chunk.candidates?.[0];
+    if (!cand) return out;
+    for (const p of cand.content?.parts || []) {
+      if (p.thought) continue;
+      if (p.functionCall) {
+        this.#closeText(out);
+        const idx = this.next++;
+        const id = newToolId();
+        this.toolIds.push(id);
+        if (p.thoughtSignature) this.vsigs[id] = p.thoughtSignature;
+        out.push(sse('content_block_start', { index: idx, content_block: { type: 'tool_use', id, name: p.functionCall.name, input: {} } }));
+        const args = p.functionCall.args || {};
+        if (Object.keys(args).length) out.push(sse('content_block_delta', { index: idx, delta: { type: 'input_json_delta', partial_json: JSON.stringify(args) } }));
+        out.push(sse('content_block_stop', { index: idx }));
+        this.answered = true;
+      } else if (p.text) {
+        if (this.textIdx === null) {
+          this.textIdx = this.next++;
+          out.push(sse('content_block_start', { index: this.textIdx, content_block: { type: 'text', text: '' } }));
+        }
+        out.push(sse('content_block_delta', { index: this.textIdx, delta: { type: 'text_delta', text: p.text } }));
+        this.answered = true;
+      }
+    }
+    if (cand.finishReason) this.finish = { reason: cand.finishReason, message: cand.finishMessage };
+    return out;
+  }
+  // Vertex marks the end with a finishReason on the last chunk, then closes the stream.
+  end() {
+    const out = [];
+    this.#closeText(out);
+    const reason = this.finish?.reason;
+    if (!reason) return [...out, this.fail('Gemini stream ended before it finished')];
+    if (!this.answered && VERTEX_REFUSALS.has(reason)) return [...out, this.fail(refusalMessage(reason, this.finish.message))];
+    if (this.cache && this.toolIds.length && Object.keys(this.vsigs).length) this.cache.set(this.toolIds[0], { vsigs: this.vsigs });
+    out.push(sse('message_delta', { delta: { stop_reason: vertexStop(reason, this.toolIds.length > 0), stop_sequence: null }, usage: vertexUsage(this.usage) }));
+    out.push(sse('message_stop', {}));
+    this.finished = true;
+    return out;
+  }
+  fail(message) {
+    return StreamTranslator.prototype.fail.call(this, message);
+  }
+}
+
+// Access tokens for Vertex, from Application Default Credentials (gcloud auth
+// application-default login, or a service account key in GOOGLE_APPLICATION_CREDENTIALS), or
+// else from the gcloud CLI's own login. Tokens are kept in memory only and never logged.
+export class GoogleToken {
+  constructor({ file, run = runCommand, fetchImpl = (...a) => fetch(...a) } = {}) {
+    this.file = file ?? (process.env.GOOGLE_APPLICATION_CREDENTIALS || path.join(os.homedir(), '.config', 'gcloud', 'application_default_credentials.json'));
+    this.run = run;
+    this.fetch = fetchImpl;
+    this.token = null;
+    this.expires = 0;
+    this.pending = null;
+  }
+  async get({ force = false } = {}) {
+    if (!force && this.token && Date.now() < this.expires - 5 * 60 * 1000) return this.token;
+    this.pending ||= this.#refresh().finally(() => (this.pending = null));
+    return this.pending;
+  }
+  async #refresh() {
+    let cred = null;
+    try {
+      cred = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+    } catch { /* no ADC file: use the gcloud CLI */ }
+    let token;
+    let ttl;
+    if (cred?.type === 'authorized_user') {
+      ({ token, ttl } = await this.#exchange({ grant_type: 'refresh_token', refresh_token: cred.refresh_token, client_id: cred.client_id, client_secret: cred.client_secret }, 'https://oauth2.googleapis.com/token'));
+    } else if (cred?.type === 'service_account') {
+      const now = Math.floor(Date.now() / 1000);
+      const aud = cred.token_uri || 'https://oauth2.googleapis.com/token';
+      const enc = (o) => Buffer.from(JSON.stringify(o)).toString('base64url');
+      const unsigned = `${enc({ alg: 'RS256', typ: 'JWT' })}.${enc({ iss: cred.client_email, scope: 'https://www.googleapis.com/auth/cloud-platform', aud, iat: now, exp: now + 3600 })}`;
+      const signature = crypto.createSign('RSA-SHA256').update(unsigned).sign(cred.private_key, 'base64url');
+      ({ token, ttl } = await this.#exchange({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: `${unsigned}.${signature}` }, aud));
+    } else {
+      try {
+        token = (await this.run('gcloud', ['auth', 'print-access-token'])).trim();
+      } catch {
+        throw new UpstreamError(401, 'authentication_error', 'Google login needed for Vertex: run  gcloud auth application-default login');
+      }
+      ttl = 50 * 60;
+    }
+    if (!token) throw new UpstreamError(401, 'authentication_error', 'Google login returned no token. Run: gcloud auth application-default login');
+    this.token = token;
+    this.expires = Date.now() + ttl * 1000;
+    return token;
+  }
+  async #exchange(form, url) {
+    const r = await this.fetch(url, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(form).toString() });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok || !j.access_token) {
+      const why = j.error_description || j.error || `HTTP ${r.status}`;
+      throw new UpstreamError(401, 'authentication_error', `Google login for Vertex failed (${why}). Run: gcloud auth application-default login`);
+    }
+    return { token: j.access_token, ttl: j.expires_in || 3600 };
+  }
+}
+
+function runCommand(cmd, args) {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { timeout: 30000 }, (err, stdout) => (err ? reject(err) : resolve(stdout)));
+  });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -407,17 +760,29 @@ function lastUserText(body) {
   return text.replace(/^Perform a web search for the query:\s*/i, '').trim();
 }
 
-export function toSearchInteraction(body, model, { maxOutput = FALLBACK_MAX_OUTPUT, today = new Date() } = {}) {
+// Google Search has no domain filter, so the domains go into the instructions, and the sources
+// are filtered again afterwards.
+function searchNotes(body, today) {
   const ws = (body.tools || []).find(isWebSearchTool) || {};
-  // Only the search tool: Claude Code sends no other tools with a WebSearch request.
-  const req = toInteraction({ ...body, model, tools: [] }, { maxOutput });
-  req.tools = [{ type: 'google_search' }];
-  // Google Search has no domain filter, so the domains go into the instructions, and the
-  // sources are filtered again afterwards.
   const notes = [`Today's date is ${today.toISOString().slice(0, 10)}.`];
   if (ws.allowed_domains?.length) notes.push(`Use only sources from these domains: ${ws.allowed_domains.join(', ')}.`);
   if (ws.blocked_domains?.length) notes.push(`Never use sources from these domains: ${ws.blocked_domains.join(', ')}.`);
-  req.system_instruction = [req.system_instruction, notes.join(' ')].filter(Boolean).join('\n\n');
+  return notes.join(' ');
+}
+
+export function toSearchInteraction(body, model, { maxOutput = FALLBACK_MAX_OUTPUT, today = new Date() } = {}) {
+  // Only the search tool: Claude Code sends no other tools with a WebSearch request.
+  const req = toInteraction({ ...body, model, tools: [] }, { maxOutput });
+  req.tools = [{ type: 'google_search' }];
+  req.system_instruction = [req.system_instruction, searchNotes(body, today)].filter(Boolean).join('\n\n');
+  return req;
+}
+
+export function toVertexSearch(body, { maxOutput = FALLBACK_MAX_OUTPUT, today = new Date() } = {}) {
+  const req = toVertex({ ...body, tools: [] }, { maxOutput });
+  req.tools = [{ googleSearch: {} }];
+  const system = [req.systemInstruction?.parts?.[0]?.text, searchNotes(body, today)].filter(Boolean).join('\n\n');
+  req.systemInstruction = { parts: [{ text: system }] };
   return req;
 }
 
@@ -439,7 +804,11 @@ export async function resolveSourceUrls(urls, { timeoutMs = 3000 } = {}) {
   return out;
 }
 
-export async function fromSearchInteraction(inter, model, { allowed = [], blocked = [], fallbackQuery = '', resolve = resolveSourceUrls } = {}) {
+// The search queries, answer text, cited sources and billed search count of a Gemini search.
+function searchPartsFromInteraction(inter) {
+  if (inter.status === 'failed') {
+    throw new UpstreamError(500, 'api_error', 'Gemini search: ' + ((inter.errors || []).map((e) => e.message).join('; ') || 'interaction failed'));
+  }
   const queries = [];
   const texts = [];
   const cites = [];
@@ -451,10 +820,30 @@ export async function fromSearchInteraction(inter, model, { allowed = [], blocke
       for (const c of s.content || []) {
         if (c.type !== 'text' || !c.text) continue;
         texts.push(c.text);
-        for (const a of c.annotations || []) if (a.type === 'url_citation' && a.url) cites.push(a);
+        for (const a of c.annotations || []) if (a.type === 'url_citation' && a.url) cites.push({ url: a.url, title: a.title });
       }
     }
   }
+  const billed = (inter.usage?.grounding_tool_count || []).find((g) => g.type === 'google_search')?.count;
+  return { queries, texts, cites, billed, status: inter.status === 'incomplete' ? 'max_tokens' : 'end_turn', usage: usageOf(inter.usage) };
+}
+
+function searchPartsFromVertex(resp) {
+  const cand = resp.candidates?.[0] || {};
+  const texts = (cand.content?.parts || []).filter((p) => !p.thought && p.text).map((p) => p.text);
+  if (!texts.length && (VERTEX_REFUSALS.has(cand.finishReason) || resp.promptFeedback?.blockReason)) {
+    throw new UpstreamError(500, 'api_error', 'Gemini search: ' + refusalMessage(cand.finishReason || resp.promptFeedback.blockReason, cand.finishMessage));
+  }
+  const gm = cand.groundingMetadata || {};
+  const queries = (gm.webSearchQueries || []).filter(Boolean);
+  const cites = (gm.groundingChunks || []).map((c) => c.web).filter((w) => w?.uri).map((w) => ({ url: w.uri, title: w.title }));
+  return { queries, texts, cites, billed: undefined, status: cand.finishReason === 'MAX_TOKENS' ? 'max_tokens' : 'end_turn', usage: vertexUsage(resp.usageMetadata) };
+}
+
+export const fromSearchInteraction = (inter, model, opts) => buildSearchMessage(searchPartsFromInteraction(inter), model, opts);
+export const fromVertexSearch = (resp, model, opts) => buildSearchMessage(searchPartsFromVertex(resp), model, opts);
+
+async function buildSearchMessage({ queries, texts, cites, billed, status, usage: baseUsage }, model, { allowed = [], blocked = [], fallbackQuery = '', resolve = resolveSourceUrls } = {}) {
   const real = cites.length ? await resolve(cites.map((a) => a.url)) : new Map();
   const seen = new Set();
   const results = [];
@@ -467,8 +856,7 @@ export async function fromSearchInteraction(inter, model, { allowed = [], blocke
     if (blocked.some((d) => onDomain(host, d))) continue;
     results.push({ type: 'web_search_result', title: a.title || host || url, url, encrypted_content: '', page_age: null });
   }
-  const billed = (inter.usage?.grounding_tool_count || []).find((g) => g.type === 'google_search')?.count;
-  const usage = { ...usageOf(inter.usage), server_tool_use: { web_search_requests: billed ?? queries.length } };
+  const usage = { ...baseUsage, server_tool_use: { web_search_requests: billed ?? queries.length } };
   const id = 'srvtoolu_gemini_' + crypto.randomBytes(12).toString('hex');
   const content = [
     { type: 'server_tool_use', id, name: 'web_search', input: { query: queries.join('; ') || fallbackQuery } },
@@ -482,7 +870,7 @@ export async function fromSearchInteraction(inter, model, { allowed = [], blocke
     role: 'assistant',
     model,
     content,
-    stop_reason: inter.status === 'incomplete' ? 'max_tokens' : 'end_turn',
+    stop_reason: status,
     stop_sequence: null,
     usage,
   };
@@ -508,11 +896,12 @@ export function messageSseBody(msg) {
   return out;
 }
 
-async function searchOnGemini(body, res, { key, limits, model }) {
+async function searchOnGemini(body, res, { backend, limits, model }) {
   const t0 = Date.now();
   const ws = (body.tools || []).find(isWebSearchTool) || {};
-  const ireq = toSearchInteraction(body, model, { maxOutput: limits.get(geminiName(model)) || FALLBACK_MAX_OUTPUT });
+  const maxOutput = limits.get(geminiName(model)) || FALLBACK_MAX_OUTPUT;
   const stream = body.stream === true;
+  const via = backend.name === 'vertex' ? { via: 'vertex' } : {};
   const abort = new AbortController();
   let ping;
   res.on('close', () => {
@@ -529,37 +918,95 @@ async function searchOnGemini(body, res, { key, limits, model }) {
   }
   const fail = (status, type, message) => {
     clearInterval(ping);
-    log({ route: 'search', model, status, ms: Date.now() - t0, error: message.slice(0, 300) });
+    log({ route: 'search', ...via, model, status, ms: Date.now() - t0, error: message.slice(0, 300) });
     if (!stream) return sendJson(res, status, anthropicError(type, message));
     res.end(sse('error', { error: { type, message } }));
   };
-  let inter;
+  let msg;
   try {
-    const up = await fetch(`${GEMINI_BASE}/interactions`, {
-      method: 'POST',
-      headers: { 'x-goog-api-key': key, 'content-type': 'application/json' },
-      body: JSON.stringify(ireq),
-      signal: abort.signal,
-    });
+    const up = await backend.search(body, model, { maxOutput, signal: abort.signal });
     if (!up.ok) return fail(up.status, errorType(up.status), 'Gemini search: ' + geminiErrorMessage(await up.text(), up.status));
-    inter = await up.json();
+    msg = await backend.searchMessage(await up.json(), model, {
+      allowed: ws.allowed_domains || [],
+      blocked: ws.blocked_domains || [],
+      fallbackQuery: lastUserText(body),
+    });
   } catch (e) {
     if (abort.signal.aborted) return clearInterval(ping);
+    if (e instanceof UpstreamError) return fail(e.status, e.type, e.message);
     return fail(502, 'api_error', 'bridge could not reach Gemini: ' + e.message);
   }
-  if (inter.status === 'failed') {
-    return fail(500, 'api_error', 'Gemini search: ' + ((inter.errors || []).map((e) => e.message).join('; ') || 'interaction failed'));
-  }
-  const msg = await fromSearchInteraction(inter, model, {
-    allowed: ws.allowed_domains || [],
-    blocked: ws.blocked_domains || [],
-    fallbackQuery: lastUserText(body),
-  });
   clearInterval(ping);
   const { server_tool_use, ...usage } = msg.usage;
-  log({ route: 'search', model, status: 200, ms: Date.now() - t0, searches: server_tool_use.web_search_requests, sources: msg.content[1].content.length, ...usage });
+  log({ route: 'search', ...via, model, status: 200, ms: Date.now() - t0, searches: server_tool_use.web_search_requests, sources: msg.content[1].content.length, ...usage });
   if (!stream) return sendJson(res, 200, msg);
   res.end(messageSseBody(msg));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Backends: how the bridge reaches Gemini. Each one builds and sends a request, and turns the
+// answer into an Anthropic message or stream.
+// ---------------------------------------------------------------------------------------------
+export function apiKeyBackend(key) {
+  const post = (body, signal) =>
+    fetch(`${GEMINI_BASE}/interactions`, {
+      method: 'POST',
+      headers: { 'x-goog-api-key': key, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      signal,
+    });
+  return {
+    name: 'gemini-api',
+    send: (body, { stream, cache, maxOutput, signal }) => {
+      const ireq = toInteraction(body, { cache, maxOutput });
+      if (stream) ireq.stream = true;
+      return post(ireq, signal);
+    },
+    fromJson: (inter, model, cache) => {
+      if (inter.status === 'failed') {
+        throw new UpstreamError(500, 'api_error', 'Gemini: ' + ((inter.errors || []).map((e) => e.message).join('; ') || 'interaction failed'));
+      }
+      return fromInteraction(inter, model, cache);
+    },
+    translator: (model, cache) => new StreamTranslator(model, cache),
+    search: (body, model, { maxOutput, signal }) => post(toSearchInteraction(body, model, { maxOutput }), signal),
+    searchMessage: fromSearchInteraction,
+  };
+}
+
+// Output limits of Gemini models on Vertex (there is no API-key models list to read them from).
+// Other models get FALLBACK_MAX_OUTPUT, which every current Gemini model accepts.
+export const VERTEX_OUTPUT_LIMITS = { 'gemini-4-carbon': 32768, 'gemini-4-hydrogen': 65536, 'gemini-4-helium': 65536 };
+
+export function vertexBackend({ project, location = 'global', token }) {
+  const host = location === 'global' ? 'aiplatform.googleapis.com' : `${location}-aiplatform.googleapis.com`;
+  const url = (model, stream) =>
+    `https://${host}/v1/projects/${encodeURIComponent(project)}/locations/${encodeURIComponent(location)}/publishers/google/models/${encodeURIComponent(geminiName(model))}:` +
+    (stream ? 'streamGenerateContent?alt=sse' : 'generateContent');
+  const post = async (model, stream, body, signal) => {
+    const send = async (force) =>
+      fetch(url(model, stream), {
+        method: 'POST',
+        headers: { authorization: `Bearer ${await token.get({ force })}`, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+        signal,
+      });
+    let r = await send(false);
+    if (r.status === 401) {
+      // The token stopped working before its expiry time: get a new one and try once more.
+      await r.body?.cancel();
+      r = await send(true);
+    }
+    return r;
+  };
+  return {
+    name: 'vertex',
+    send: (body, { stream, cache, maxOutput, signal }) => post(body.model, stream, toVertex(body, { cache, maxOutput }), signal),
+    fromJson: fromVertex,
+    translator: (model, cache) => new VertexStreamTranslator(model, cache),
+    search: (body, model, { maxOutput, signal }) => post(model, false, toVertexSearch(body, { maxOutput }), signal),
+    searchMessage: fromVertexSearch,
+  };
 }
 
 function sendJson(res, status, obj) {
@@ -611,47 +1058,43 @@ function geminiErrorMessage(text, status) {
   return `HTTP ${status} with no message from Google (the model may not be available to this project)`;
 }
 
-async function callGemini(body, res, { key, cache, limits }) {
+async function callGemini(body, res, { backend, cache, limits }) {
   const t0 = Date.now();
   const model = body.model;
-  const ireq = toInteraction(body, { cache, maxOutput: limits.get(geminiName(model)) || FALLBACK_MAX_OUTPUT });
   const stream = body.stream === true;
-  if (stream) ireq.stream = true;
-
+  const via = backend.name === 'vertex' ? { via: 'vertex' } : {};
   const abort = new AbortController();
   res.on('close', () => abort.abort());
   let up;
   try {
-    up = await fetch(`${GEMINI_BASE}/interactions`, {
-      method: 'POST',
-      headers: { 'x-goog-api-key': key, 'content-type': 'application/json' },
-      body: JSON.stringify(ireq),
-      signal: abort.signal,
-    });
+    up = await backend.send(body, { stream, cache, maxOutput: limits.get(geminiName(model)) || FALLBACK_MAX_OUTPUT, signal: abort.signal });
   } catch (e) {
-    log({ route: 'gemini', model, error: e.message });
+    if (abort.signal.aborted) return;
+    log({ route: 'gemini', ...via, model, error: e.message });
+    if (e instanceof UpstreamError) return sendJson(res, e.status, anthropicError(e.type, e.message));
     return sendJson(res, 502, anthropicError('api_error', 'bridge could not reach Gemini: ' + e.message));
   }
   if (!up.ok) {
     const msg = geminiErrorMessage(await up.text(), up.status);
-    log({ route: 'gemini', model, status: up.status, ms: Date.now() - t0, error: msg.slice(0, 300) });
+    log({ route: 'gemini', ...via, model, status: up.status, ms: Date.now() - t0, error: msg.slice(0, 300) });
     return sendJson(res, up.status, anthropicError(errorType(up.status), 'Gemini: ' + msg));
   }
 
   if (!stream) {
-    const inter = await up.json();
-    if (inter.status === 'failed') {
-      const msg = (inter.errors || []).map((e) => e.message).join('; ') || 'interaction failed';
-      log({ route: 'gemini', model, status: 500, error: msg });
-      return sendJson(res, 500, anthropicError('api_error', 'Gemini: ' + msg));
+    let msg;
+    try {
+      msg = backend.fromJson(await up.json(), model, cache);
+    } catch (e) {
+      const err = e instanceof UpstreamError ? e : new UpstreamError(502, 'api_error', 'Gemini sent an answer the bridge could not read: ' + e.message);
+      log({ route: 'gemini', ...via, model, status: err.status, error: err.message.slice(0, 300) });
+      return sendJson(res, err.status, anthropicError(err.type, err.message));
     }
-    const msg = fromInteraction(inter, model, cache);
-    log({ route: 'gemini', model, status: 200, ms: Date.now() - t0, stop: msg.stop_reason, ...msg.usage });
+    log({ route: 'gemini', ...via, model, status: 200, ms: Date.now() - t0, stop: msg.stop_reason, ...msg.usage });
     return sendJson(res, 200, msg);
   }
 
   res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
-  const tr = new StreamTranslator(model, cache);
+  const tr = backend.translator(model, cache);
   res.write(tr.start());
   const decoder = new TextDecoder();
   let buffer = '';
@@ -662,21 +1105,24 @@ async function callGemini(body, res, { key, cache, limits }) {
       const [events, rest] = parseSseChunk(buffer);
       buffer = rest;
       for (const ev of events) {
-        if (ev.event_type === 'interaction.completed') lastUsage = ev.interaction?.usage || {};
+        if (ev.event_type === 'interaction.completed') lastUsage = usageOf(ev.interaction?.usage);
+        else if (ev.usageMetadata) lastUsage = vertexUsage(ev.usageMetadata);
         for (const out of tr.handle(ev)) res.write(out);
         if (tr.finished) break;
       }
       if (tr.finished) break;
     }
+    // A last event without its closing blank line.
+    if (!tr.finished && buffer.trim()) for (const ev of parseSseChunk(buffer + '\n\n')[0]) for (const out of tr.handle(ev)) res.write(out);
   } catch (e) {
     if (!abort.signal.aborted && !tr.finished) res.write(tr.fail('Gemini stream broke: ' + e.message));
   }
-  if (!tr.finished && !abort.signal.aborted) res.write(tr.fail('Gemini stream ended before it finished'));
+  if (!tr.finished && !abort.signal.aborted) for (const out of tr.end()) res.write(out);
   res.end();
-  log({ route: 'gemini', model, status: 200, stream: true, ms: Date.now() - t0, tools: tr.toolIds.length, ...usageOf(lastUsage) });
+  log({ route: 'gemini', ...via, model, status: 200, stream: true, ms: Date.now() - t0, tools: tr.toolIds.length, ...lastUsage });
 }
 
-export function createServer({ key, token, cache, limits = new Map(), searchModel = '' }) {
+export function createServer({ key, backend = apiKeyBackend(key), token, cache, limits = new Map(), searchModel = '' }) {
   return http.createServer(async (req, res) => {
     try {
       let url = req.url || '/';
@@ -704,12 +1150,12 @@ export function createServer({ key, token, cache, limits = new Map(), searchMode
       // Google Search, or, if BRIDGE_SEARCH_MODEL names a Claude model, on that Claude model.
       if ((body.tools || []).some(isWebSearchTool)) {
         const model = searchModel || body.model;
-        if (isGeminiModel(model)) return await searchOnGemini(body, res, { key, limits, model: geminiName(model) });
+        if (isGeminiModel(model)) return await searchOnGemini(body, res, { backend, limits, model: geminiName(model) });
         const original = body.model;
         body.model = model;
         return passthrough(req, res, url, Buffer.from(JSON.stringify(body)), 'search', `${original} -> ${model}`);
       }
-      return await callGemini(body, res, { key, cache, limits });
+      return await callGemini(body, res, { backend, cache, limits });
     } catch (e) {
       log({ route: 'bridge', error: e.stack || e.message });
       if (!res.headersSent) sendJson(res, 500, anthropicError('api_error', 'bridge error: ' + e.message));
@@ -732,16 +1178,30 @@ async function loadOutputLimits(key) {
 
 async function main() {
   const key = process.env.GEMINI_API_KEY;
-  if (!key) {
-    console.error('bridge: GEMINI_API_KEY is not set');
-    process.exit(1);
-  }
   delete process.env.GEMINI_API_KEY;
   fs.mkdirSync(HOME_DIR, { recursive: true, mode: 0o700 });
   const cache = new ThoughtCache(path.join(HOME_DIR, 'thoughts.jsonl'));
   const limits = new Map();
+  let backend;
+  let googleToken;
+  if (process.env.BRIDGE_BACKEND === 'vertex') {
+    const project = process.env.BRIDGE_VERTEX_PROJECT;
+    if (!project) {
+      console.error('bridge: BRIDGE_VERTEX_PROJECT is not set');
+      process.exit(1);
+    }
+    googleToken = new GoogleToken();
+    backend = vertexBackend({ project, location: process.env.BRIDGE_VERTEX_LOCATION || 'global', token: googleToken });
+    for (const [m, n] of Object.entries(VERTEX_OUTPUT_LIMITS)) limits.set(m, n);
+  } else {
+    if (!key) {
+      console.error('bridge: GEMINI_API_KEY is not set');
+      process.exit(1);
+    }
+    backend = apiKeyBackend(key);
+  }
   const server = createServer({
-    key,
+    backend,
     token: process.env.BRIDGE_TOKEN || '',
     cache,
     limits,
@@ -767,8 +1227,13 @@ async function main() {
     port = await listen(0); // another claude-gemini session holds the port: take any free one
   }
   if (process.env.BRIDGE_PORT_FILE) fs.writeFileSync(process.env.BRIDGE_PORT_FILE, String(port));
-  log({ route: 'startup', port, pid: process.pid });
-  for (const [k, v] of await loadOutputLimits(key)) limits.set(k, v);
+  log({ route: 'startup', port, pid: process.pid, backend: backend.name });
+  if (googleToken) {
+    // Check the Google login now, so a problem shows in the log before the first request.
+    googleToken.get().catch((e) => log({ route: 'startup', warning: e.message }));
+  } else {
+    for (const [k, v] of await loadOutputLimits(key)) limits.set(k, v);
+  }
 
   // Exit if the wrapper that started us is gone (for example after kill -9).
   const parent = process.ppid;

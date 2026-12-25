@@ -7,12 +7,19 @@
 #   /model opus                back to Claude, on your normal login
 # Plain `claude` is not touched by any of this.
 #
-# Settings (environment variables, all optional):
-#   CLAUDE_GEMINI_MODEL   model to start on (default gemini-4-carbon)
+# Settings (environment variables, all optional; ./install.sh can also save the first four in
+# ~/.claude-gemini/config, and an environment variable wins over the saved value):
+#   CLAUDE_GEMINI_BACKEND how to reach Gemini: gemini-api (default, API key) or vertex (Vertex AI
+#                         in a Google Cloud project, with your Google login)
+#   CLAUDE_GEMINI_VERTEX_PROJECT   Google Cloud project for vertex (default: gcloud's project)
+#   CLAUDE_GEMINI_VERTEX_LOCATION  Vertex location for vertex (default global)
+#   CLAUDE_GEMINI_MODEL   model to start on (default gemini-4-carbon; with vertex, gemini-4-argon)
 #   CLAUDE_GEMINI_PORT    port to try first (default 4099; a free port is used if it is taken)
 #   CLAUDE_GEMINI_MODELS  Gemini models listed in the /model menu, separated by spaces
 #                         (default: gemini-4-carbon gemini-4-hydrogen gemini-4-helium gemini-4-neon
-#                         gemini-3.8-flash). Any gemini-* name also works with /model <name>.
+#                         gemini-3.8-flash; with vertex: gemini-4-argon gemini-4-carbon
+#                         gemini-4-hydrogen gemini-3.8-flash). Any gemini-* name also works with
+#                         /model <name>.
 #   CLAUDE_GEMINI_HAIKU_MODEL  model for Claude Code's "haiku" jobs (small background tasks, and
 #                         subagents that ask for haiku). Default gemini-4-hydrogen. Set it to
 #                         "claude" to keep Claude Haiku.
@@ -20,27 +27,60 @@
 #                         model, with Google Search. A claude-* name uses that Claude model instead.
 #   CLAUDE_GEMINI_HOME    where the bridge lives (default ~/.claude-gemini)
 #
-# The Gemini API key comes from macOS Keychain (service name: gemini-api-key), or else from the
-# GEMINI_API_KEY environment variable. Only the bridge receives it, never Claude Code.
+# With gemini-api, the Gemini API key comes from macOS Keychain (service name: gemini-api-key), or
+# else from the GEMINI_API_KEY environment variable. Only the bridge receives it, never Claude Code.
+# With vertex, the bridge uses your Google login (gcloud auth application-default login).
 
 set -uo pipefail
 
 HOME_DIR="${CLAUDE_GEMINI_HOME:-$HOME/.claude-gemini}"
 LOG="$HOME_DIR/bridge.log"
-DEFAULT_MODEL="${CLAUDE_GEMINI_MODEL:-gemini-4-carbon}"
+
+# Settings saved by ./install.sh, as NAME=value lines. Read, never run as code.
+if [ -f "$HOME_DIR/config" ]; then
+  while IFS='=' read -r name value; do
+    case "$name" in
+      CLAUDE_GEMINI_BACKEND|CLAUDE_GEMINI_VERTEX_PROJECT|CLAUDE_GEMINI_VERTEX_LOCATION|CLAUDE_GEMINI_MODEL)
+        [ -z "${!name:-}" ] && printf -v "$name" '%s' "$value" ;;
+    esac
+  done < "$HOME_DIR/config"
+fi
+BACKEND="${CLAUDE_GEMINI_BACKEND:-gemini-api}"
+# On Vertex, Gemini 4 Carbon often answers 403 ("needs an eligible paid billing account"), while
+# Gemini 4 Argon works, so Vertex starts on Argon.
+case "$BACKEND" in
+  vertex) DEFAULT_MODEL="${CLAUDE_GEMINI_MODEL:-gemini-4-argon}" ;;
+  *) DEFAULT_MODEL="${CLAUDE_GEMINI_MODEL:-gemini-4-carbon}" ;;
+esac
 
 KEY=""
-if command -v security >/dev/null 2>&1; then
-  KEY="$(security find-generic-password -s gemini-api-key -w 2>/dev/null || true)"
-fi
-KEY="${KEY:-${GEMINI_API_KEY:-}}"
-unset GEMINI_API_KEY
-if [ -z "$KEY" ]; then
-  echo "claude-gemini: no Gemini API key found." >&2
-  echo "On a Mac: security add-generic-password -a \"\$USER\" -s gemini-api-key -w" >&2
-  echo "Elsewhere: export GEMINI_API_KEY=... in your shell profile." >&2
-  exit 1
-fi
+VERTEX_PROJECT=""
+case "$BACKEND" in
+  vertex)
+    unset GEMINI_API_KEY
+    VERTEX_PROJECT="${CLAUDE_GEMINI_VERTEX_PROJECT:-$(gcloud config get-value project 2>/dev/null || true)}"
+    if [ -z "$VERTEX_PROJECT" ]; then
+      echo "claude-gemini: Vertex needs a Google Cloud project. Set CLAUDE_GEMINI_VERTEX_PROJECT," >&2
+      echo "or run: ./install.sh --vertex YOUR_PROJECT" >&2
+      exit 1
+    fi ;;
+  gemini-api)
+    if command -v security >/dev/null 2>&1; then
+      KEY="$(security find-generic-password -s gemini-api-key -w 2>/dev/null || true)"
+    fi
+    KEY="${KEY:-${GEMINI_API_KEY:-}}"
+    unset GEMINI_API_KEY
+    if [ -z "$KEY" ]; then
+      echo "claude-gemini: no Gemini API key found." >&2
+      echo "On a Mac: security add-generic-password -a \"\$USER\" -s gemini-api-key -w" >&2
+      echo "Elsewhere: export GEMINI_API_KEY=... in your shell profile." >&2
+      echo "Or use Vertex AI with your Google login: ./install.sh --vertex YOUR_PROJECT" >&2
+      exit 1
+    fi ;;
+  *)
+    echo "claude-gemini: CLAUDE_GEMINI_BACKEND must be gemini-api or vertex, not: $BACKEND" >&2
+    exit 1 ;;
+esac
 
 # /model saves the chosen model as the default for new sessions in settings.json. A Gemini model
 # there would break plain `claude`, so remember the default now and put it back on exit.
@@ -55,20 +95,25 @@ case "$ORIG_MODEL" in
   \"gemini-*) [ -f "$SAVED_DEFAULT" ] && ORIG_MODEL="$(cat "$SAVED_DEFAULT")" ;;
   *) printf '%s' "$ORIG_MODEL" > "$SAVED_DEFAULT" ;;
 esac
+# Picking the "haiku" row of the /model menu saves the alias "haiku". Here that row runs Gemini,
+# but in plain `claude` the same alias means Claude Haiku, so a "haiku" saved during this session
+# is put back too.
 restore_default_model() {
   node -e '
     const fs = require("fs");
-    const [file, origJson] = process.argv.slice(1);
+    const [file, origJson, haikuIsGemini] = process.argv.slice(1);
     let s;
     try { s = JSON.parse(fs.readFileSync(file, "utf8")); } catch { process.exit(0); }
-    if (typeof s.model !== "string" || !/^gemini-/i.test(s.model)) process.exit(0);
+    const ours = typeof s.model === "string" &&
+      (/^gemini-/i.test(s.model) || (haikuIsGemini === "1" && s.model === "haiku" && origJson !== JSON.stringify("haiku")));
+    if (!ours) process.exit(0);
     const orig = JSON.parse(origJson);
     if (typeof orig === "string" && !/^gemini-/i.test(orig)) s.model = orig; else delete s.model;
     const tmp = file + ".claude-gemini.tmp";
     fs.writeFileSync(tmp, JSON.stringify(s, null, 2) + "\n", { mode: fs.statSync(file).mode });
     fs.renameSync(tmp, file);
     console.error("claude-gemini: restored your default model for plain claude: " + (s.model ?? "(none)"));
-  ' "$SETTINGS" "$ORIG_MODEL"
+  ' "$SETTINGS" "$ORIG_MODEL" "$([ "${CLAUDE_GEMINI_HAIKU_MODEL:-}" = claude ] || echo 1)"
 }
 
 PORT_FILE="$(mktemp "${TMPDIR:-/tmp}/claude-gemini-port.XXXXXX")" || exit 1
@@ -76,6 +121,8 @@ TOKEN="$(node -e 'process.stdout.write(require("crypto").randomBytes(16).toStrin
 
 # The key goes only to the bridge, never into Claude Code's environment.
 GEMINI_API_KEY="$KEY" BRIDGE_TOKEN="$TOKEN" BRIDGE_PORT="${CLAUDE_GEMINI_PORT:-4099}" BRIDGE_PORT_FILE="$PORT_FILE" \
+  BRIDGE_BACKEND="$BACKEND" BRIDGE_VERTEX_PROJECT="$VERTEX_PROJECT" \
+  BRIDGE_VERTEX_LOCATION="${CLAUDE_GEMINI_VERTEX_LOCATION:-global}" \
   node "$HOME_DIR/bridge.mjs" >>"$LOG" 2>&1 &
 BRIDGE_PID=$!
 unset KEY
@@ -122,18 +169,26 @@ esac
 # Claude Code's /model menu lists only Claude models it knows. Add the Gemini models after them
 # with the modelPicker setting. It is passed with --settings, so only this Claude Code process
 # sees it, and plain `claude` keeps its normal menu. A --settings of your own replaces it.
-GEMINI_MODELS="${CLAUDE_GEMINI_MODELS:-gemini-4-carbon gemini-4-hydrogen gemini-4-helium gemini-4-neon gemini-3.8-flash}"
+# Vertex offers Gemini 4 Argon, which new API-key projects cannot use. Helium and Neon are left out
+# of the Vertex menu: on Vertex they answer "not found" or need a paid billing account in a supported
+# region. Add them back with CLAUDE_GEMINI_MODELS if your project can use them.
+case "$BACKEND" in
+  vertex) DEFAULT_MENU="gemini-4-argon gemini-4-carbon gemini-4-hydrogen gemini-3.8-flash" ;;
+  *) DEFAULT_MENU="gemini-4-carbon gemini-4-hydrogen gemini-4-helium gemini-4-neon gemini-3.8-flash" ;;
+esac
+GEMINI_MODELS="${CLAUDE_GEMINI_MODELS:-$DEFAULT_MENU}"
 SETTINGS_ARGS=()
 for arg in "$@"; do
   case "$arg" in --settings|--settings=*) GEMINI_MODELS="" ;; esac
 done
 if [ -n "$GEMINI_MODELS" ]; then
   # shellcheck disable=SC2086 # one argument per model name
-  PICKER="$(node -e '
+  PICKER="$(CG_BACKEND="$BACKEND" node -e '
     const notes = {
-      "gemini-4-carbon": "Gemini, the default model of claude-gemini",
+      "gemini-4-carbon": process.env.CG_BACKEND === "vertex" ? "Gemini. On Vertex it may need a paid billing account" : "Gemini, the default model of claude-gemini",
       "gemini-4-hydrogen": "Gemini, faster. Also runs the haiku jobs and WebSearch",
       "gemini-4-helium": "Gemini, faster",
+      "gemini-4-argon": "Gemini, on Vertex AI only. The default model with Vertex",
     };
     const label = (id) => id.split("-").map((w) => w[0].toUpperCase() + w.slice(1)).join(" ");
     const options = process.argv.slice(1).map((model) => ({ model, label: label(model), description: notes[model] || "Gemini, through the claude-gemini bridge" }));

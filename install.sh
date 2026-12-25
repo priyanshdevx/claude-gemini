@@ -3,6 +3,10 @@
 #
 #   ./install.sh                          install; asks for your Gemini API key if none is saved yet
 #   ./install.sh --create-key PROJECT_ID  install, and create a Gemini-only API key in your GCP project
+#   ./install.sh --vertex PROJECT_ID [LOCATION]
+#                                         install, and use Vertex AI in your GCP project with your
+#                                         Google login instead of an API key (location: global)
+#   ./install.sh --api-key                install, and switch back from Vertex to the API key
 #   ./install.sh --uninstall              remove the command and the bridge (keeps your key)
 #
 # Safe to run again: it replaces the files and keeps your key, log and settings.
@@ -22,17 +26,27 @@ step() { printf '\n==> %s\n' "$*"; }
 fail() { printf '\ninstall: %s\n' "$*" >&2; exit 1; }
 
 project=""
+vertex_project=""
+vertex_location="global"
+vertex_new=false
+# A Vertex setup saved by an earlier --vertex run stays in use when you run ./install.sh again.
+backend=gemini-api
+grep -qx 'CLAUDE_GEMINI_BACKEND=vertex' "$HOME_DIR/config" 2>/dev/null && backend=vertex
 case "${1:-}" in
   "") ;;
-  --create-key) project="${2:-}"; [ -n "$project" ] || fail "--create-key needs your GCP project id, e.g. ./install.sh --create-key my-project" ;;
+  --create-key) project="${2:-}"; [ -n "$project" ] || fail "--create-key needs your GCP project id, e.g. ./install.sh --create-key my-project"
+    backend=gemini-api ;;
+  --vertex) vertex_project="${2:-}"; [ -n "$vertex_project" ] || fail "--vertex needs your GCP project id, e.g. ./install.sh --vertex my-project"
+    vertex_location="${3:-global}"; backend=vertex; vertex_new=true ;;
+  --api-key) backend=gemini-api ;;
   --uninstall)
     rm -f "$BIN_DIR/claude-gemini"
-    for f in bridge.mjs bridge.log thoughts.jsonl default-model.json; do rm -f "$HOME_DIR/$f"; done
+    for f in bridge.mjs bridge.log thoughts.jsonl default-model.json config; do rm -f "$HOME_DIR/$f"; done
     rmdir "$HOME_DIR" 2>/dev/null || true
     say "Removed claude-gemini."
     $IS_MAC && say "Your Gemini key is still in Keychain. Remove it with: security delete-generic-password -s $KEY_SERVICE"
     exit 0 ;;
-  -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
+  -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
   *) fail "unknown option: $1 (see ./install.sh --help)" ;;
 esac
 
@@ -62,6 +76,83 @@ case ":$PATH:" in
   *) say "Note: $BIN_DIR is not on your PATH. Add this line to your shell profile:"
      say "  export PATH=\"$BIN_DIR:\$PATH\"" ;;
 esac
+
+# ---- Vertex AI ---------------------------------------------------------------------------------
+# Prints "STATUS message" for one tiny request to MODEL on Vertex, using the bridge's own Google
+# login code (Application Default Credentials, or else the gcloud CLI login).
+# The first argument is a placeholder: with node -e, process.argv[1] is the first argument, and the
+# bridge starts its server when that names bridge.mjs.
+vertex_check() {
+  node --input-type=module -e '
+    const [bridge, project, location, model] = process.argv.slice(2);
+    const { GoogleToken } = await import(bridge);
+    let token;
+    try { token = await new GoogleToken().get(); } catch (e) { console.log("401 " + e.message); process.exit(0); }
+    const host = location === "global" ? "aiplatform.googleapis.com" : location + "-aiplatform.googleapis.com";
+    const url = `https://${host}/v1/projects/${project}/locations/${location}/publishers/google/models/${model}:generateContent`;
+    try {
+      const r = await fetch(url, { method: "POST", headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+        body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "Reply with: ok" }] }], generationConfig: { maxOutputTokens: 200 } }) });
+      const j = await r.json().catch(() => ({}));
+      console.log(r.status + " " + (j.error?.message || "ok"));
+    } catch (e) { console.log("0 " + e.message); }' vertex-check "$HOME_DIR/bridge.mjs" "$1" "$2" "$3"
+}
+
+if [ "$backend" = vertex ]; then
+  if [ -z "$vertex_project" ]; then
+    # Running again with a saved Vertex setup: read it back.
+    vertex_project="$(sed -n 's/^CLAUDE_GEMINI_VERTEX_PROJECT=//p' "$HOME_DIR/config")"
+    vertex_location="$(sed -n 's/^CLAUDE_GEMINI_VERTEX_LOCATION=//p' "$HOME_DIR/config")"
+    vertex_location="${vertex_location:-global}"
+  fi
+  step "Setting up Vertex AI in GCP project $vertex_project ($vertex_location)"
+  command -v gcloud >/dev/null 2>&1 || fail "Vertex needs the gcloud CLI: https://cloud.google.com/sdk"
+  if $vertex_new; then
+    gcloud services enable aiplatform.googleapis.com --project "$vertex_project" \
+      || say "Warning: could not turn on the Vertex AI API. A project owner can turn it on, or run: gcloud auth login"
+  fi
+  result="$(vertex_check "$vertex_project" "$vertex_location" gemini-4-hydrogen)"
+  if [ "${result%% *}" = 401 ]; then
+    say "claude-gemini uses your Google login (Application Default Credentials) for Vertex."
+    if [ -t 0 ]; then
+      say "Opening the Google sign-in in your browser..."
+      gcloud auth application-default login || fail "Google sign-in did not finish"
+      result="$(vertex_check "$vertex_project" "$vertex_location" gemini-4-hydrogen)"
+    else
+      fail "sign in first with: gcloud auth application-default login   (then run this again)"
+    fi
+  fi
+  case "$result" in
+    "200 "*) say "Vertex answered with gemini-4-hydrogen. Your login and project work." ;;
+    403*) fail "Vertex refused access: ${result#* }
+Ask a project owner for the role \"Vertex AI User\" (roles/aiplatform.user) on $vertex_project." ;;
+    *) fail "the Vertex test call failed: $result" ;;
+  esac
+  # Pick the start model: the first of these that this project can use on Vertex.
+  start_model=""
+  # Argon first: on Vertex, Carbon often answers 403 even when it worked a minute earlier.
+  for m in "${CLAUDE_GEMINI_MODEL:-gemini-4-argon}" gemini-4-carbon gemini-4-hydrogen; do
+    r="$(vertex_check "$vertex_project" "$vertex_location" "$m")"
+    if [ "${r%% *}" = 200 ]; then start_model="$m"; break; fi
+    say "Note: $m is not usable here right now: ${r#* }"
+  done
+  start_model="${start_model:-gemini-4-hydrogen}"
+  umask 077
+  printf 'CLAUDE_GEMINI_BACKEND=vertex\nCLAUDE_GEMINI_VERTEX_PROJECT=%s\nCLAUDE_GEMINI_VERTEX_LOCATION=%s\nCLAUDE_GEMINI_MODEL=%s\n' \
+    "$vertex_project" "$vertex_location" "$start_model" > "$HOME_DIR/config"
+  say "Saved in $HOME_DIR/config: Vertex, project $vertex_project, start model $start_model."
+  step "Done"
+  cat <<EOF
+Start it:                claude-gemini          (Gemini through Vertex AI, starts on $start_model)
+Switch to Claude:        /model opus
+Pick a Gemini model:     /model
+Watch requests live:     tail -f $HOME_DIR/bridge.log
+Back to the API key:     ./install.sh --api-key
+Plain 'claude' is not changed.
+EOF
+  exit 0
+fi
+rm -f "$HOME_DIR/config"
 
 # ---- Gemini API key --------------------------------------------------------------------------
 saved_key() {
